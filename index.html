@@ -53,10 +53,7 @@
     <label>Load strength <input id="strength" type="range" min="-2" max="2" step="0.05" value="0"><output id="strengthOut"></output></label>
     <span class="status" id="status"></span>
   </div>
-  <p class="note"><span id="size">1024×512 elements (1.1M degrees of freedom)</span>, optimized every frame on your GPU: phase-field design,
-    steps on an upper bound of the compliance, one multigrid V-cycle per update. Every frame shows the optimizer's current iterate.
-    Detail lowers the perimeter (boundary-length) penalty γ, which lets finer trusses pay off. Large rearrangements take a few seconds to settle.
-    <a href="https://github.com/Janos95/webgpu-topopt">Source</a></p>
+  <p class="note"><a href="https://github.com/Janos95/webgpu-topopt">Source</a></p>
 </main>
 <script type="module" src="./demo/main.js"></script>
 </body>

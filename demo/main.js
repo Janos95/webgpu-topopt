@@ -4,7 +4,6 @@ import { SingleLevel } from '../src/multilevel.js';
 const qs = new URLSearchParams(location.search);
 const NY = Math.max(128, Math.min(2048, +(qs.get('ny') || 512))), NX = 2 * NY; // default 1024x512; ?ny=1024 for 2048x1024 on desktop GPUs
 const $ = id => document.getElementById(id);
-$('size').textContent = `${NX}×${NY} elements (${(2 * (NX + 1) * (NY + 1) / 1e6).toFixed(1)}M degrees of freedom)`;
 // resolution picker: reloads the page with ?ny= (keeps the other query parameters)
 const resSel = $('res');
 if (![...resSel.options].some(o => +o.value === NY)) resSel.add(new Option(`${NX}×${NY}`, NY));
