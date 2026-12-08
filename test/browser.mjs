@@ -22,4 +22,9 @@ await page.mouse.up();
 await page.waitForTimeout(4000);
 console.log('status:', await page.textContent('#status'));
 await page.screenshot({ path: 'out/browser_2.png' });
+// detail slider: switch to a coarse perimeter weight and back
+await page.evaluate(() => { const d = document.getElementById('detail'); d.value = '0.4'; d.dispatchEvent(new Event('input')); d.dispatchEvent(new Event('change')); });
+await page.waitForTimeout(5000);
+console.log('detail:', await page.textContent('#detailOut'), 'status:', await page.textContent('#status'));
+await page.screenshot({ path: 'out/browser_3.png' });
 await browser.close();

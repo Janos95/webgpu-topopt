@@ -48,11 +48,13 @@
   <div class="controls">
     <button id="toggle" disabled>Pause</button>
     <label>Load width <input id="width" type="range" min="0.01" max="0.4" step="0.005" value="0.06"><output id="widthOut"></output></label>
+    <label>Detail <input id="detail" type="range" min="0" max="1" step="0.01" value="0.9"><output id="detailOut"></output></label>
     <label>Load strength <input id="strength" type="range" min="-2" max="2" step="0.05" value="0"><output id="strengthOut"></output></label>
     <span class="status" id="status"></span>
   </div>
   <p class="note">2048×1024 elements (4.2M degrees of freedom), optimized every frame on your GPU: phase-field design,
-    steps on an upper bound of the compliance, one multigrid V-cycle per update. Large rearrangements take a few seconds to settle.
+    steps on an upper bound of the compliance, one multigrid V-cycle per update. Every frame shows the optimizer's current iterate.
+    Detail lowers the perimeter (boundary-length) penalty γ, which lets finer trusses pay off. Large rearrangements take a few seconds to settle.
     <a href="https://github.com/Janos95/webgpu-topopt">Source</a></p>
 </main>
 <script type="module" src="./demo/main.js"></script>

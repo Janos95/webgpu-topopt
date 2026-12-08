@@ -6,6 +6,10 @@ const NY = Math.max(128, Math.min(2048, +(qs.get('ny') || 1024))), NX = 2 * NY; 
 const $ = id => document.getElementById(id);
 const msg = $('msg'), gpuCanvas = $('gpu'), overlay = $('overlay'), stage = $('stage');
 const load = { cx: 0.92, cy: 0.5, w: +$('width').value, F: 1 };
+// detail slider t in [0,1] -> perimeter weight gamma, log scale from 0.05 (coarse) to 0.0002 (fine trusses)
+const G_HI = 0.05, G_LO = 0.0002;
+const gammaOf = t => G_HI * (G_LO / G_HI) ** t;
+if (qs.get('gamma')) $('detail').value = Math.log(+qs.get('gamma') / G_HI) / Math.log(G_LO / G_HI);
 let running = true, solver, device, ctx, pipeline, bindGroup, viewU;
 let pendingLoad = true, inflight = 0, frames = 0, fpsT0 = performance.now(), fps = 0, volFrac = null;
 // ?readback=1: render offscreen and blit through a 2D canvas (for headless browsers without a GPU swap chain)
@@ -35,7 +39,7 @@ async function init() {
   // design updates per frame (?k=); 2 fit a 60 Hz frame at 2048x1024 on a desktop GPU.
   // Design direction: symmetric-filtered, trust-region-scaled gradient ('sds', see src/topopt2d.js) - smooth fronts,
   // no detached shells / thin void strips.
-  solver = new SingleLevel(device, NX, NY, { updates: Math.max(1, Math.min(8, +(qs.get('k') || 2))), opts: { volPenalty: 3, rebuildEvery: 4 } });
+  solver = new SingleLevel(device, NX, NY, { updates: Math.max(1, Math.min(8, +(qs.get('k') || 2))), opts: { volPenalty: 3, rebuildEvery: 4, gamma: gammaOf(+$('detail').value) } });
   await solver.init({ loads: [], supports: [{ rect: [0, 0, 0, 1], fix: 'xy' }] }, load);
 
   // render: bilinear lookup of the fine phase field, drawn as ink on paper
@@ -173,6 +177,14 @@ function syncInputs() {
   $('strengthOut').textContent = load.F.toFixed(2) + '×';
   pendingLoad = true; drawOverlay();
 }
+function syncDetail(apply) {
+  const g = gammaOf(+$('detail').value);
+  $('detailOut').textContent = 'γ ' + (g >= 0.01 ? g.toFixed(2) : g >= 0.001 ? g.toFixed(3) : g.toFixed(4));
+  if (apply && solver) { solver.fine.setParams({ gamma: g }); } // programs rebuild with the new weight
+}
+$('detail').addEventListener('input', () => syncDetail(false));
+$('detail').addEventListener('change', () => syncDetail(true));
+syncDetail(false);
 widthIn.addEventListener('input', syncInputs); strIn.addEventListener('input', syncInputs);
 $('toggle').addEventListener('click', () => {
   running = !running;
