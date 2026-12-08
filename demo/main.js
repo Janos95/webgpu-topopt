@@ -2,8 +2,14 @@
 import { SingleLevel } from '../src/multilevel.js';
 
 const qs = new URLSearchParams(location.search);
-const NY = Math.max(128, Math.min(2048, +(qs.get('ny') || 1024))), NX = 2 * NY; // ?ny=512 for smaller GPUs
+const NY = Math.max(128, Math.min(2048, +(qs.get('ny') || 512))), NX = 2 * NY; // default 1024x512; ?ny=1024 for 2048x1024 on desktop GPUs
 const $ = id => document.getElementById(id);
+$('size').textContent = `${NX}×${NY} elements (${(2 * (NX + 1) * (NY + 1) / 1e6).toFixed(1)}M degrees of freedom)`;
+// resolution picker: reloads the page with ?ny= (keeps the other query parameters)
+const resSel = $('res');
+if (![...resSel.options].some(o => +o.value === NY)) resSel.add(new Option(`${NX}×${NY}`, NY));
+resSel.value = String(NY);
+resSel.addEventListener('change', () => { const q = new URLSearchParams(location.search); q.set('ny', resSel.value); location.search = q.toString(); });
 const msg = $('msg'), gpuCanvas = $('gpu'), overlay = $('overlay'), stage = $('stage');
 const load = { cx: 0.92, cy: 0.5, w: +$('width').value, F: 1 };
 // detail slider t in [0,1] -> perimeter weight gamma, log scale from 0.05 (coarse) to 0.0002 (fine trusses)

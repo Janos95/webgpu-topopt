@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Realtime Topology Optimization</title>
-<meta name="description" content="Interactive 2D phase-field topology optimization on WebGPU (2048×1024 elements).">
+<meta name="description" content="Interactive 2D phase-field topology optimization on WebGPU (1024×512 elements by default, up to 2048×1024 with ?ny=1024).">
 <style>
   :root {
     --bg: #fcfcfb; --surface: #ffffff; --ink: #0b0b0b; --ink2: #52514e; --muted: #8c8b86; --line: #e2e1dc;
@@ -28,6 +28,7 @@
   button.paused { background: transparent; color: var(--accent); }
   label { display: flex; align-items: center; gap: 10px; color: var(--ink2); }
   input[type=range] { width: 180px; accent-color: var(--accent); }
+  select { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
   output { color: var(--ink); font-variant-numeric: tabular-nums; min-width: 3.5em; }
   .status { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
   .msg { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; color: #52514e; background: #fcfcfb; }
@@ -47,12 +48,13 @@
   </div>
   <div class="controls">
     <button id="toggle" disabled>Pause</button>
+    <label>Resolution <select id="res"><option value="256">512×256</option><option value="512">1024×512</option><option value="1024">2048×1024</option></select></label>
     <label>Load width <input id="width" type="range" min="0.01" max="0.4" step="0.005" value="0.06"><output id="widthOut"></output></label>
     <label>Detail <input id="detail" type="range" min="0" max="1" step="0.01" value="0.9"><output id="detailOut"></output></label>
     <label>Load strength <input id="strength" type="range" min="-2" max="2" step="0.05" value="0"><output id="strengthOut"></output></label>
     <span class="status" id="status"></span>
   </div>
-  <p class="note">2048×1024 elements (4.2M degrees of freedom), optimized every frame on your GPU: phase-field design,
+  <p class="note"><span id="size">1024×512 elements (1.1M degrees of freedom)</span>, optimized every frame on your GPU: phase-field design,
     steps on an upper bound of the compliance, one multigrid V-cycle per update. Every frame shows the optimizer's current iterate.
     Detail lowers the perimeter (boundary-length) penalty γ, which lets finer trusses pay off. Large rearrangements take a few seconds to settle.
     <a href="https://github.com/Janos95/webgpu-topopt">Source</a></p>
