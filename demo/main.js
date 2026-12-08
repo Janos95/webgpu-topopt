@@ -45,7 +45,7 @@ async function init() {
   // design updates per frame (?k=); 2 fit a 60 Hz frame at 2048x1024 on a desktop GPU.
   // Design direction: symmetric-filtered, trust-region-scaled gradient ('sds', see src/topopt2d.js) - smooth fronts,
   // no detached shells / thin void strips.
-  solver = new SingleLevel(device, NX, NY, { updates: Math.max(1, Math.min(8, +(qs.get('k') || 2))), opts: { volPenalty: 3, rebuildEvery: 4, gamma: gammaOf(+$('detail').value) } });
+  solver = new SingleLevel(device, NX, NY, { updates: Math.max(1, Math.min(8, +(qs.get('k') || 2))), opts: { volPenalty: 3, rebuildEvery: 4, loadPad: 0.012, gamma: gammaOf(+$('detail').value) } });
   await solver.init({ loads: [], supports: [{ rect: [0, 0, 0, 1], fix: 'xy' }] }, load);
 
   // render: bilinear lookup of the fine phase field, drawn as ink on paper
