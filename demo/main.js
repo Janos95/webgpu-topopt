@@ -1,5 +1,5 @@
-// Interactive demo: 2048x1024 phase-field topology optimization, cascadic two-level MM solver, all on WebGPU.
-import { Cascade } from '../src/multilevel.js';
+// Interactive demo: 2048x1024 phase-field topology optimization on a single grid, all on WebGPU.
+import { SingleLevel } from '../src/multilevel.js';
 
 const qs = new URLSearchParams(location.search);
 const NY = Math.max(128, Math.min(2048, +(qs.get('ny') || 1024))), NX = 2 * NY; // ?ny=512 for smaller GPUs
@@ -32,7 +32,8 @@ async function init() {
   else { ctx = gpuCanvas.getContext('webgpu'); ctx.configure({ device, format, alphaMode: 'opaque' }); }
 
   msg.textContent = 'Setting up the solver…';
-  solver = new Cascade(device, NX, NY, { factor: 8, coarseUpdates: 4, fineUpdates: 1, fineRebuildEvery: 4, opts: { volPenalty: 3, rebuildEvery: 4 } });
+  // design updates per frame (?k=); 2 fits a 60 Hz frame at 2048x1024 on a desktop GPU
+  solver = new SingleLevel(device, NX, NY, { updates: Math.max(1, Math.min(8, +(qs.get('k') || 2))), opts: { volPenalty: 3, rebuildEvery: 4 } });
   await solver.init({ loads: [], supports: [{ rect: [0, 0, 0, 1], fix: 'xy' }] }, load);
 
   // render: bilinear lookup of the fine phase field, drawn as ink on paper
@@ -130,7 +131,7 @@ async function readStats() {
   showStatus();
 }
 function showStatus() {
-  $('status').textContent = running ? `${fps.toFixed(0)} frames/s` + (volFrac != null ? ` · ${(100 * volFrac).toFixed(1)}% material` : '') : 'paused';
+  $('status').textContent = running ? `${fps.toFixed(0)} frames/s · ${solver.updates} updates/frame` + (volFrac != null ? ` · ${(100 * volFrac).toFixed(1)}% material` : '') : 'paused';
 }
 
 // ---- overlay: clamped edge and the draggable load

@@ -243,3 +243,28 @@ export class Cascade extends TwoLevel {
     return read ? this.fine.objFromS(res.S) : null;
   }
 }
+
+// Single fine level with the same interface as the multilevel drivers (used by the demo).
+// Each frame runs `updates` MM design updates (Helmholtz-preconditioned, one V-cycle each).
+export class SingleLevel {
+  constructor(device, nelx, nely, { updates = 2, opts = {} } = {}) {
+    this.fine = new TopOpt2D(device, nelx, nely, { stateSteps: 1, ...opts });
+    this.updates = updates;
+  }
+  async init(scene, load) {
+    const t = this.fine;
+    t.setScene(scene);
+    await t.submit([{ name: 'l', ops: [t.setSegmentLoad(load)] }], { read: false });
+    await t.init();
+  }
+  loadOps(load) { return [this.fine.setSegmentLoad(load)]; }
+  phases() {
+    const ph = [];
+    for (let k = 0; k < this.updates; k++) { ph.push(...this.fine.phasesMM()); this.fine.iter++; }
+    return ph;
+  }
+  encodeFrame(enc, extraOps = []) {
+    const ph = this.phases();
+    this.fine.encode(enc, extraOps.length ? [{ name: 'load', ops: extraOps }, ...ph] : ph);
+  }
+}

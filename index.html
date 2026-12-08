@@ -51,8 +51,8 @@
     <label>Load strength <input id="strength" type="range" min="-2" max="2" step="0.05" value="0"><output id="strengthOut"></output></label>
     <span class="status" id="status"></span>
   </div>
-  <p class="note">2048×1024 elements (4.2M degrees of freedom), solved every frame on your GPU: phase-field design, compliance bound steps,
-    one multigrid V-cycle per update, and a 256×128 coarse design level that leads topology changes.
+  <p class="note">2048×1024 elements (4.2M degrees of freedom), optimized every frame on your GPU: phase-field design,
+    steps on an upper bound of the compliance, one multigrid V-cycle per update. Large rearrangements take a few seconds to settle.
     <a href="https://github.com/Janos95/webgpu-topopt">Source</a></p>
 </main>
 <script type="module" src="./demo/main.js"></script>
