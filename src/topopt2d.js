@@ -35,7 +35,6 @@ const DEFAULTS = {
   pen: 3, emin: 1e-4, e0: 1,
   volPenalty: 1.5, // nu in J
   gamma: 0.05, // perimeter weight (relative to domain height)
-  loadPad: 0, // >0: solid pad of this thickness (fraction of the height) on the loaded side of the load segment
   eps: 1.5, // interface parameter in cells
   phi0: 0.5,
   // multigrid
@@ -150,17 +149,7 @@ export class TopOpt2D {
     this.device.queue.writeBuffer(this.loadU, 0, new Uint8Array(ab));
     this.device.queue.writeBuffer(this.S, SL.FF * 4, new Float32Array([ff]));
     this.segment = { ix0, ix1, iy };
-    this.writePad();
     return this.opU('segload', W.loadShader, this.loadU, { 1: this.f, 2: this.FR }, nx * ny);
-  }
-  // solid pad above the load segment (below it when the load sits on the top edge); the force acts on its lower face
-  writePad() {
-    if (!(this.o.loadPad > 0) || !this.segment) return;
-    const { ix0, ix1, iy } = this.segment, t = Math.max(2, Math.round(this.o.loadPad * this.nely));
-    const ex0 = Math.max(0, Math.min(ix0, ix1 - 1)), ex1 = Math.min(this.nelx, Math.max(ix1, ix0 + 1));
-    const ey0 = iy + t <= this.nely ? iy : Math.max(0, iy - t), ey1 = Math.min(this.nely, ey0 + t);
-    if (!this.padU) this.padU = this.device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.device.queue.writeBuffer(this.padU, 0, new Uint32Array([this.nelx, this.nely, ex0, ex1, ey0, ey1, 0, 0]));
   }
   // phases: [{name, ops}] ; returns optional timing
   encode(enc, phases) {
@@ -646,7 +635,6 @@ export class TopOpt2D {
       design.push(this.dop('mmsel', W.mmSelectShader, { 1: this.phi, 2: this.cand, 3: this.S }, sb));
     }
     const update = [this.dop('interp', W.interpShader, { 1: this.phi, 2: this.E })];
-    if (this.o.loadPad > 0 && this.padU) update.unshift(this.opU('pad', W.padShader, this.padU, { 1: this.phi }, this.N));
     const hier = this.hierarchyOps();
     pr = { state, stats, design, update, hier, diag0: [this.smootherSetup(0)] };
     this.progs.set(key, pr);

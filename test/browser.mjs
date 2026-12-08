@@ -11,7 +11,7 @@ const has = await page.evaluate(async () => { const a = await navigator.gpu?.req
 console.log('adapter:', has);
 await page.waitForFunction(() => document.getElementById('msg').style.display === 'none', null, { timeout: 120000 }).catch(e => console.log('init timeout'));
 console.log('msg:', await page.textContent('#msg'));
-await page.waitForTimeout(+(process.env.WAIT || 6000));
+await page.waitForTimeout(6000);
 console.log('status:', await page.textContent('#status'));
 await page.screenshot({ path: 'out/browser_1.png' });
 const box = await page.locator('#overlay').boundingBox();

@@ -803,21 +803,6 @@ fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: ve
 }`;
 }
 
-// passive solid pad under a load: phi = 1 on elements [ex0,ex1) x [ey0,ey1) (a fixed, non-design region; empty if ex0 >= ex1)
-export function padShader() {
-  return `
-struct U { nex: u32, ney: u32, ex0: u32, ex1: u32, ey0: u32, ey1: u32, p0: u32, p1: u32 };
-@group(0) @binding(0) var<uniform> P: U;
-@group(0) @binding(1) var<storage, read_write> PHI: array<f32>;
-@compute @workgroup_size(${WG})
-fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {
-  let e = g.x + g.y * nw.x * ${WG}u;
-  if (e >= P.nex * P.ney) { return; }
-  let ex = e % P.nex; let ey = e / P.nex;
-  if (ex >= P.ex0 && ex < P.ex1 && ey >= P.ey0 && ey < P.ey1) { PHI[e] = 1.0; }
-}`;
-}
-
 // candidates along a given direction D (e.g. a prolongated coarse correction): CAND_k = clamp(phi + s_k D)
 export function dirCandShader() {
   return elemKernel(`
