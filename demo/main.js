@@ -32,8 +32,11 @@ async function init() {
   else { ctx = gpuCanvas.getContext('webgpu'); ctx.configure({ device, format, alphaMode: 'opaque' }); }
 
   msg.textContent = 'Setting up the solver…';
-  // design updates per frame (?k=); 2 fits a 60 Hz frame at 2048x1024 on a desktop GPU
-  solver = new SingleLevel(device, NX, NY, { updates: Math.max(1, Math.min(8, +(qs.get('k') || 2))), opts: { volPenalty: 3, rebuildEvery: 4 } });
+  // design updates per frame (?k=). Each update tracks the displacement with 2 V-cycles: with one, the state lags a
+  // moving load and the gate freezes the design. Emin 1e-3 keeps void-supported loads solvable in fp32, and the
+  // per-element move limit 0.3 stops growth fronts from splitting into bands (islands / thin void strips).
+  solver = new SingleLevel(device, NX, NY, { updates: Math.max(1, Math.min(8, +(qs.get('k') || 1))),
+    opts: { volPenalty: 3, rebuildEvery: 4, emin: 1e-3, stateSteps: 2, mmMove: 0.3 } });
   await solver.init({ loads: [], supports: [{ rect: [0, 0, 0, 1], fix: 'xy' }] }, load);
 
   // render: bilinear lookup of the fine phase field, drawn as ink on paper

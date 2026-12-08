@@ -41,7 +41,7 @@ const DEFAULTS = {
   omega: 0.6, nu1: 2, nu2: 2, maxCoarse: 200, smoother: 'gs', gsOmega: 1.0,
   // MM
   mmInner: 3, mmSteps: [2, 1, 0.5, 0.25], mmMove: 1, stateSteps: 1, rebuildEvery: 1, gate: 0.02, gateMode: 'energy', gateEnergy: 1e-3,
-  designPrecond: 'mg', dmgOmega: 0.8, dmgCycles: 1,
+  designPrecond: 'mg', dmgOmega: 0.8, dmgCycles: 1, scaleMax: 1e4,
   // L-BFGS
   lbfgsM: 6, lbfgsMove: 0.1, tightTol: 1e-5, tightMaxIt: 400, armijo: 1e-4,
 };
@@ -279,9 +279,10 @@ export class TopOpt2D {
   //   'residual'        : |r|^2 <= gate^2 |f|^2
   gateWords() {
     const o = this.o;
-    if (!(o.gate > 0)) return [['u', SL.STATS + 2], ['f', 1e30], ['u', SL.FF], ['u', 0]];
-    if (o.gateMode === 'residual') return [['u', SL.STATS + 2], ['f', o.gate * o.gate], ['u', SL.FF], ['u', 0]];
-    return [['u', SL.STATE + 2 * (Math.max(o.stateSteps, 1) - 1)], ['f', o.gateEnergy], ['u', SL.STATS], ['u', 0]];
+    const sm = ['f', o.scaleMax];
+    if (!(o.gate > 0)) return [['u', SL.STATS + 2], ['f', 1e30], ['u', SL.FF], sm];
+    if (o.gateMode === 'residual') return [['u', SL.STATS + 2], ['f', o.gate * o.gate], ['u', SL.FF], sm];
+    return [['u', SL.STATE + 2 * (Math.max(o.stateSteps, 1) - 1)], ['f', o.gateEnergy], ['u', SL.STATS], sm];
   }
   setParams(p) { Object.assign(this.o, p); this.progs.clear(); }
 

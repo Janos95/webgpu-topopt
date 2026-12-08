@@ -491,7 +491,7 @@ struct U { nex: u32, ney: u32, n: u32, pen: f32,
            emin: f32, e0: f32, nun: f32, gamn: f32,
            eps: f32, invcref: f32, mv: f32, sbase: u32,
            s0: f32, s1: f32, s2: f32, s3: f32,
-           gslot: u32, gmax: f32, ffslot: u32, q1: u32 };`;
+           gslot: u32, gmax: f32, ffslot: u32, smax: f32 };`;
 
 export const designHelpers = `
 fn Ei(x: f32) -> f32 { let t = clamp(x, 0.0, 1.0); return P.emin + pow(max(t, 1e-12), P.pen) * (P.e0 - P.emin); }
@@ -617,7 +617,7 @@ export function mmSelectShader() {
     S[b + 5u] = f32(k);
     // adapt the step scale used by dirLadder: grow when the longest step wins, shrink when only the shortest (or none) does
     let sc = S[126u];
-    if (ok && k == 0) { S[126u] = min(sc * 2.0, 1e4); }
+    if (ok && k == 0) { S[126u] = min(sc * 2.0, P.smax); }
     if (ok && (k == 3 || k < 0)) { S[126u] = max(sc * 0.5, 1e-3); }
   }`);
 }

@@ -3,11 +3,15 @@
 **Live demo:** https://janosmeny.com/webgpu-topopt/ — 2048×1024 elements (4.2M DOF), left edge clamped,
 drag the load segment and the structure re-routes in real time (needs WebGPU; `?ny=512` for a smaller grid).
 
-How a frame works (`SingleLevel` in `src/multilevel.js`): 2 design updates on the single 2048×1024 grid, each with
-- 1 warm-started PCG step with a Galerkin geometric-multigrid V-cycle (displacement)
+How a frame works (`SingleLevel` in `src/multilevel.js`): 1 design update on the single 2048×1024 grid, with
+- 2 warm-started PCG steps with a Galerkin geometric-multigrid V-cycle (displacement)
 - the complementary-energy upper bound on compliance, a Helmholtz-preconditioned design direction
   (scalar multigrid on the design grid), 4 step lengths evaluated on the bound and the best picked on the GPU,
   an adaptive step scale, and a gate that blocks design moves while the displacement is inaccurate
+
+Demo settings that remove artifacts (black islands, thin void strips along growing fronts): `emin: 1e-3` (void-supported
+loads stay solvable in fp32, so the gate does not freeze the design), `stateSteps: 2` (the state keeps up with a moving
+load), `mmMove: 0.3` (larger per-element steps split growth fronts into bands). 1 update per frame (~12 ms at 2048×1024).
 
 A cascadic coarse design level (`Cascade`, 256×128 leading topology changes) converges faster at first but ends in
 worse local optima (512×256: J 1.580 vs 1.523; 2048×1024 after 60 s: 1.604 vs 1.507), so the demo does not use it.
