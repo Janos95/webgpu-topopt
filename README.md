@@ -1,6 +1,6 @@
 # Phase-field topology optimization on WebGPU — 2D prototype
 
-**Live demo:** https://janos95.github.io/webgpu-topopt/ — 2048×1024 elements (4.2M DOF), left edge clamped,
+**Live demo:** https://janosmeny.com/webgpu-topopt/ — 2048×1024 elements (4.2M DOF), left edge clamped,
 drag the load segment and the structure re-routes in real time (needs WebGPU; `?ny=512` for a smaller grid).
 
 How a frame works (`src/multilevel.js`, class `Cascade`):
