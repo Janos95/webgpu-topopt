@@ -76,6 +76,7 @@ fn at(x: i32, y: i32) -> f32 {
   resize();
   new ResizeObserver(resize).observe(stage);
   msg.style.display = 'none';
+  $('hint').classList.remove('gone'); placeHint();
   $('toggle').disabled = false;
   requestAnimationFrame(loop);
   setInterval(readStats, 500);
@@ -86,6 +87,7 @@ function resize() {
   for (const c of [gpuCanvas, overlay]) { c.width = Math.max(1, Math.round(r.width * dpr)); c.height = Math.max(1, Math.round(r.height * dpr)); }
   if (device) device.queue.writeBuffer(viewU, 0, new Float32Array([gpuCanvas.width, gpuCanvas.height, NX, NY]));
   drawOverlay();
+  if (!$('hint').classList.contains('gone')) placeHint();
 }
 
 function loop() {
@@ -165,13 +167,20 @@ function drawOverlay() {
     g.beginPath(); g.moveTo(x, y); g.lineTo(x - 4.5 * s, y - 8 * s); g.lineTo(x + 4.5 * s, y - 8 * s); g.closePath(); g.fill();
   }
 }
+// first-visit hint: a pulsing ring on the load and a "Drag the load" tag; gone after the first drag
+function placeHint() {
+  const h = $('hint'), r = stage.getBoundingClientRect(), s = r.width / 1000, len = (16 + 22 * Math.log2(1 + load.F)) * s;
+  h.style.setProperty('--off', `${len / 2 + 16}px`);
+  h.style.transform = `translate(${load.cx * r.width}px, ${(1 - load.cy) * r.height - len / 2}px)`;
+}
+function hideHint() { $('hint').classList.add('gone'); }
 function setLoadFromEvent(e) {
   const r = overlay.getBoundingClientRect();
   load.cx = Math.min(1, Math.max(0.02, (e.clientX - r.left) / r.width));
   load.cy = Math.min(1, Math.max(0, 1 - (e.clientY - r.top) / r.height));
   pendingLoad = true; drawOverlay();
 }
-overlay.addEventListener('pointerdown', e => { overlay.setPointerCapture(e.pointerId); overlay.classList.add('dragging'); setLoadFromEvent(e); });
+overlay.addEventListener('pointerdown', e => { hideHint(); overlay.setPointerCapture(e.pointerId); overlay.classList.add('dragging'); setLoadFromEvent(e); });
 overlay.addEventListener('pointermove', e => { if (overlay.hasPointerCapture(e.pointerId)) setLoadFromEvent(e); });
 overlay.addEventListener('pointerup', e => { overlay.releasePointerCapture(e.pointerId); overlay.classList.remove('dragging'); });
 
