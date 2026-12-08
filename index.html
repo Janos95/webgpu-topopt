@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Realtime Topology Optimization</title>
+<meta name="description" content="Interactive 2D phase-field topology optimization on WebGPU (2048×1024 elements).">
+<style>
+  :root {
+    --bg: #fcfcfb; --surface: #ffffff; --ink: #0b0b0b; --ink2: #52514e; --muted: #8c8b86; --line: #e2e1dc;
+    --accent: #2a78d6; --accent-ink: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { --bg: #141413; --surface: #1a1a19; --ink: #f0efec; --ink2: #c3c2b7; --muted: #8c8b86; --line: #33322f; --accent: #3987e5; }
+  }
+  :root[data-theme="dark"] { --bg: #141413; --surface: #1a1a19; --ink: #f0efec; --ink2: #c3c2b7; --muted: #8c8b86; --line: #33322f; --accent: #3987e5; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1240px; margin: 0 auto; padding: 20px 16px 32px; }
+  h1 { font-size: 18px; font-weight: 600; margin: 0 0 2px; }
+  .sub { color: var(--ink2); margin: 0 0 14px; }
+  .stage { position: relative; width: 100%; aspect-ratio: 2 / 1; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: #fcfcfb; touch-action: none; }
+  .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #overlay { cursor: grab; }
+  #overlay.dragging { cursor: grabbing; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; margin-top: 14px; }
+  button { font: inherit; font-weight: 600; padding: 7px 18px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-ink); cursor: pointer; min-width: 96px; }
+  button.paused { background: transparent; color: var(--accent); }
+  label { display: flex; align-items: center; gap: 10px; color: var(--ink2); }
+  input[type=range] { width: 180px; accent-color: var(--accent); }
+  output { color: var(--ink); font-variant-numeric: tabular-nums; min-width: 3.5em; }
+  .status { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .msg { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; color: #52514e; background: #fcfcfb; }
+  .note { color: var(--muted); margin-top: 18px; font-size: 13px; }
+  a { color: var(--accent); }
+  @media (max-width: 640px) { .status { margin-left: 0; width: 100%; } input[type=range] { width: 130px; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Realtime topology optimization</h1>
+  <p class="sub">Left edge clamped. Drag the red load anywhere and watch the structure re-route it.</p>
+  <div class="stage" id="stage">
+    <canvas id="gpu"></canvas>
+    <canvas id="overlay"></canvas>
+    <div class="msg" id="msg">Starting WebGPU…</div>
+  </div>
+  <div class="controls">
+    <button id="toggle" disabled>Pause</button>
+    <label>Load width <input id="width" type="range" min="0.01" max="0.4" step="0.005" value="0.06"><output id="widthOut"></output></label>
+    <label>Load strength <input id="strength" type="range" min="-2" max="2" step="0.05" value="0"><output id="strengthOut"></output></label>
+    <span class="status" id="status"></span>
+  </div>
+  <p class="note">2048×1024 elements (4.2M degrees of freedom), solved every frame on your GPU: phase-field design, compliance bound steps,
+    one multigrid V-cycle per update, and a 256×128 coarse design level that leads topology changes.
+    <a href="https://github.com/Janos95/webgpu-topopt">Source</a></p>
+</main>
+<script type="module" src="./demo/main.js"></script>
+</body>
+</html>

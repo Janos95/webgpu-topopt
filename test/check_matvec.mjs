@@ -1,0 +1,20 @@
+import { getDevice } from './node-gpu.js';
+import { TopOpt2D, computeK0 } from '../src/topopt2d.js';
+import fs from 'fs';
+const { dev } = await getDevice();
+const nelx = 8, nely = 4;
+const t = new TopOpt2D(dev, nelx, nely, { maxCoarse: 10 });
+t.setScene({ loads: [{ x: 1, y: 0.5, fx: 0, fy: -1, r: 0.05 }], supports: [{ x: 0, y: 0.5, r: 0.6, fix: 'xy' }] });
+const phi = new Float32Array(t.N); for (let i = 0; i < t.N; i++) phi[i] = 0.2 + 0.8 * ((i * 7) % 5) / 4;
+t.setPhi(phi); await t.rebuild();
+const nd = t.levels[0].ndof;
+const x = new Float32Array(nd); for (let i = 0; i < nd; i++) x[i] = Math.sin(i * 1.3);
+dev.queue.writeBuffer(t.p, 0, x);
+await t.submit([{ name: 'mv', ops: [t.opMat(0, 'matvec', t.p, t.q), t.opDiag(0)] }], { read: false });
+const y = await t.readBuffer(t.q, nd * 4);
+const id = await t.readBuffer(t.levels[0].ID, nd * 4);
+// level-1 element matrices
+const KE1 = await t.readBuffer(t.levels[1].KE, t.levels[1].nex * t.levels[1].ney * 64 * 4);
+const E = await t.readBuffer(t.E, t.N * 4), fr = await t.readBuffer(t.FR, nd * 4);
+fs.writeFileSync('out/mv.json', JSON.stringify({ nelx, nely, K0: Array.from(computeK0(0.3)), E: Array.from(E), fr: Array.from(fr), x: Array.from(x), y: Array.from(y), id: Array.from(id), KE1: Array.from(KE1) }));
+process.exit(0);
