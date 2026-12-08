@@ -592,7 +592,7 @@ export function mmCandShader() {
   let a = AE[i];
   let e = Ei(ce); let de = dEi(ce); let d2e = d2Ei(ce);
   let gm = -a * de / (e * e) + P.nun + P.gamn * (P.eps * lap + dpsi(ce) / P.eps) + LIN[i];
-  let hc = max(a * (2.0 * de * de / (e * e * e) - d2e / (e * e)), 0.0);
+  let hc = a * (2.0 * de * de / (e * e * e) + abs(d2e) / (e * e));
   let h = hc + P.gamn * (P.eps * nb + 2.0 / P.eps) + 1e-30;
   let st = -gm / h;
   let s = vec4f(P.s0, P.s1, P.s2, P.s3);
@@ -827,7 +827,7 @@ export function designPrepShader() {
   let a = AE[i];
   let e = Ei(ce); let de = dEi(ce); let d2e = d2Ei(ce);
   let gm = -a * de / (e * e) + P.nun + P.gamn * (P.eps * lap + dpsi(ce) / P.eps) + LIN[i];
-  let hc = max(a * (2.0 * de * de / (e * e * e) - d2e / (e * e)), 0.0);
+  let hc = a * (2.0 * de * de / (e * e * e) + abs(d2e) / (e * e));
   B[i] = -gm;
   HD[i] = hc + P.gamn * 2.0 / P.eps + 1e-30;`);
 }
@@ -917,4 +917,58 @@ export function dirLadderShader() {
 @group(0) @binding(4) var<storage, read> S: array<f32>;`, `
   let s = vec4f(P.s0, P.s1, P.s2, P.s3) * S[${126}u]; // adaptive step scale (trust-region-like), see mmSelect
   CAND[i] = clamp(vec4f(PHI[i]) + clamp(s * D[i], vec4f(-P.mv), vec4f(P.mv)), vec4f(0.0), vec4f(1.0));`);
+}
+
+// ---------------------------------------------------------------------------
+// Symmetric-filtered trust-region preconditioner: d = -K D^-1 K g
+//   K = (I - w L_y)^m (I - w L_x)^m  (exact SPD Neumann diffusion)
+//   D_i = h_base + |Kg_i| / tau      (positive diagonal curvature/trust-region)
+// ---------------------------------------------------------------------------
+export function sdsGradShader() {
+  return elemKernel(`
+@group(0) @binding(1) var<storage, read> PHI: array<f32>;
+@group(0) @binding(2) var<storage, read> AE: array<f32>;
+@group(0) @binding(3) var<storage, read> LIN: array<f32>;
+@group(0) @binding(4) var<storage, read_write> G: array<f32>;`, `
+  ${lapCode('PHI')}
+  let a = AE[i];
+  let e = Ei(ce); let de = dEi(ce);
+  G[i] = -a * de / (e * e) + P.nun + P.gamn * (P.eps * lap + dpsi(ce) / P.eps) + LIN[i];`);
+}
+
+// 1D symmetric Neumann diffusion pass: Y = (I - w L_axis) X, axis=0 (x) or 1 (y)
+export function diff1dShader(axis) {
+  return `
+struct U { nex: u32, ney: u32, w: f32, p0: u32 };
+@group(0) @binding(0) var<uniform> P: U;
+@group(0) @binding(1) var<storage, read> X: array<f32>;
+@group(0) @binding(2) var<storage, read_write> Y: array<f32>;
+@compute @workgroup_size(${WG})
+fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {
+  let i = g.x + g.y * nw.x * ${WG}u;
+  if (i >= P.nex * P.ney) { return; }
+  let ex = i % P.nex; let ey = i / P.nex;
+  let c = X[i];
+  var acc = 0.0;
+  ${axis === 0 ? `
+  if (ex > 0u) { acc += X[i - 1u] - c; }
+  if (ex + 1u < P.nex) { acc += X[i + 1u] - c; }
+  ` : `
+  if (ey > 0u) { acc += X[i - P.nex] - c; }
+  if (ey + 1u < P.ney) { acc += X[i + P.nex] - c; }
+  `}
+  Y[i] = c + P.w * acc;
+}`;
+}
+
+export function sdsScaleShader() {
+  return elemKernel(`
+@group(0) @binding(1) var<storage, read> KG: array<f32>;
+@group(0) @binding(2) var<storage, read_write> Y: array<f32>;
+@group(0) @binding(3) var<storage, read> PHI: array<f32>;`, `
+  let v = KG[i];
+  let ce = PHI[i];
+  let dw = max(2.0 - 12.0 * ce * (1.0 - ce), 0.35);
+  let h = P.gamn * dw / P.eps + abs(v) / max(P.mv, 1e-4) + 1e-30;
+  Y[i] = -v / h;`);
 }

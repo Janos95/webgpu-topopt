@@ -40,8 +40,8 @@ const DEFAULTS = {
   // multigrid
   omega: 0.6, nu1: 2, nu2: 2, maxCoarse: 200, smoother: 'gs', gsOmega: 1.0,
   // MM
-  mmInner: 3, mmSteps: [2, 1, 0.5, 0.25], mmMove: 1, stateSteps: 1, rebuildEvery: 1, gate: 0.02, gateMode: 'energy', gateEnergy: 1e-3,
-  designPrecond: 'mg', dmgOmega: 0.8, dmgCycles: 1, scaleMax: 1e4,
+  mmInner: 2, mmSteps: [1, 0.5, 0.25, 0.125], mmMove: 1, stateSteps: 1, rebuildEvery: 1, gate: 0.02, gateMode: 'energy', gateEnergy: 1e-3,
+  designPrecond: 'sds', dmgOmega: 2 / 3, dmgCycles: 1, scaleMax: 1, sdsPasses: 5, sdsW: 0.24, sdsTau: 0.15,
   // L-BFGS
   lbfgsM: 6, lbfgsMove: 0.1, tightTol: 1e-5, tightMaxIt: 400, armijo: 1e-4,
 };
@@ -606,7 +606,26 @@ export class TopOpt2D {
     const design = [];
     for (let t = 0; t < o.mmInner; t++) {
       const sb = SL.MM + 8 * t;
-      if (o.designPrecond === 'mg') {
+      if (o.designPrecond === 'sds') {
+        const d0 = this.dlev[0];
+        design.push(this.dop('sds_grad', W.sdsGradShader, { 1: this.phi, 2: this.AE, 3: this.lin, 4: d0.X }));
+        const dw = [['u', this.nelx], ['u', this.nely], ['f', o.sdsW], ['u', 0]];
+        let cur = d0.X, oth = d0.Y;
+        const blur = () => {
+          for (let p = 0; p < o.sdsPasses; p++) {
+            design.push(this.op('diffx', () => W.diff1dShader(0), dw, { 1: cur, 2: oth }, this.N));
+            [cur, oth] = [oth, cur];
+            design.push(this.op('diffy', () => W.diff1dShader(1), dw, { 1: cur, 2: oth }, this.N));
+            [cur, oth] = [oth, cur];
+          }
+        };
+        blur();
+        const sw = this.dpWords(); sw[10] = ['f', o.sdsTau];
+        design.push(this.op('sds_scale', W.sdsScaleShader, sw, { 1: cur, 2: oth, 3: this.phi }, this.N));
+        [cur, oth] = [oth, cur];
+        blur();
+        design.push(this.dop('dladder', W.dirLadderShader, { 1: this.phi, 2: cur, 3: this.cand, 4: this.S }));
+      } else if (o.designPrecond === 'mg') {
         const d0 = this.dlev[0];
         design.push(this.dop('dprep', W.designPrepShader, { 1: this.phi, 2: this.AE, 3: this.lin, 4: d0.B, 5: d0.H }));
         const x = this.designMGOps(design);
