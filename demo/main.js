@@ -94,7 +94,10 @@ function loop() {
   requestAnimationFrame(loop);
   if (!solver || inflight >= 2) return;
   const enc = device.createCommandEncoder();
-  const extra = pendingLoad ? solver.loadOps(load) : [];
+  // On a load change: two extra state iterations so the accuracy gate reopens quickly, and a fresh step scale
+  // (it has shrunk to ~0 once the design has settled), so the optimizer follows the load during a drag.
+  if (pendingLoad) device.queue.writeBuffer(solver.fine.S, 126 * 4, new Float32Array([solver.fine.o.scaleMax]));
+  const extra = pendingLoad ? [...solver.loadOps(load), ...solver.fine.stateOps(2)] : [];
   pendingLoad = false;
   if (running) solver.encodeFrame(enc, extra);
   else if (extra.length) solver.fine.encode(enc, [{ name: 'load', ops: extra }]);
