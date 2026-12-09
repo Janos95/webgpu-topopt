@@ -17,6 +17,10 @@ const gammaOf = t => G_HI * (G_LO / G_HI) ** t;
 if (qs.get('gamma')) $('detail').value = Math.log(+qs.get('gamma') / G_HI) / Math.log(G_LO / G_HI);
 let running = true, solver, device, ctx, pipeline, bindGroup, viewU;
 let pendingLoad = true, inflight = 0, frames = 0, fpsT0 = performance.now(), fps = 0, volFrac = null;
+// adaptive updates/frame targeting ~10.5–12.8 ms GPU/frame; ?k= overrides manually
+const MANUAL_K = qs.has('k') ? Math.max(1, Math.min(12, +qs.get('k') || 2)) : null;
+const ADAPT = { upMs: 10.5, dnMs: 12.8, panicMs: 15.0, minK: 1, maxK: 10 };
+let gpuEma = null, adaptCool = 8, adaptWarm = 4, blockedK = Infinity, blockedAtMs = 0;
 // ?readback=1: render offscreen and blit through a 2D canvas (for headless browsers without a GPU swap chain)
 const READBACK = qs.get('readback') === '1';
 let rbTex, rbBuf, rbBusy = false, rbW = 0, rbH = 0;
@@ -41,10 +45,10 @@ async function init() {
   else { ctx = gpuCanvas.getContext('webgpu'); ctx.configure({ device, format, alphaMode: 'opaque' }); }
 
   msg.textContent = 'Setting up the solver…';
-  // design updates per frame (?k=); 2 fit a 60 Hz frame at 2048x1024 on a desktop GPU.
+  // design updates per frame: starts at 2 and adapts to GPU headroom (~10–12 ms/frame); ?k= overrides manually.
   // Design direction: symmetric-filtered, trust-region-scaled gradient ('sds', see src/topopt2d.js) - smooth fronts,
   // no detached shells / thin void strips.
-  solver = new SingleLevel(device, NX, NY, { updates: Math.max(1, Math.min(8, +(qs.get('k') || 2))), opts: { volPenalty: 3, rebuildEvery: 4, gamma: gammaOf(+$('detail').value) } });
+  solver = new SingleLevel(device, NX, NY, { updates: MANUAL_K ?? 2, opts: { volPenalty: 3, rebuildEvery: 4, gamma: gammaOf(+$('detail').value) } });
   await solver.init({ loads: [], supports: [{ rect: [0, 0, 0, 1], fix: 'xy' }] }, load);
 
   // render: bilinear lookup of the fine phase field, drawn as ink on paper
@@ -90,16 +94,52 @@ function resize() {
   if (!$('hint').classList.contains('gone')) placeHint();
 }
 
+function adaptUpdates(dt, kUsed) {
+  if (MANUAL_K !== null || !solver || kUsed !== solver.updates || dt > 200) return;
+  if (adaptWarm > 0) { adaptWarm--; return; }
+  gpuEma = gpuEma === null ? dt : 0.88 * gpuEma + 0.12 * dt;
+  const k = solver.updates;
+  if (blockedK < Infinity && gpuEma < blockedAtMs * 0.75) blockedK = Infinity;
+  if (adaptCool > 0) {
+    adaptCool--;
+    if (dt > ADAPT.panicMs && k > ADAPT.minK && adaptCool <= 12) {
+      blockedK = Math.min(blockedK, k);
+      blockedAtMs = dt * (k - 1) / k;
+      solver.updates = k - 1;
+      gpuEma = blockedAtMs;
+      adaptCool = 10;
+      showStatus();
+    }
+    return;
+  }
+  if (gpuEma > ADAPT.dnMs && k > ADAPT.minK) {
+    blockedK = Math.min(blockedK, k);
+    blockedAtMs = gpuEma * (k - 1) / k;
+    solver.updates = k - 1;
+    gpuEma = blockedAtMs;
+    adaptCool = 16;
+    showStatus();
+  } else if (gpuEma <= ADAPT.upMs && k + 1 < blockedK && k < ADAPT.maxK) {
+    solver.updates = k + 1;
+    gpuEma = null; // measure the new k cleanly without assuming c0 = 0
+    adaptCool = 16;
+    showStatus();
+  }
+}
+
 function loop() {
   requestAnimationFrame(loop);
   if (!solver || inflight >= 2) return;
+  const didRun = running, kUsed = solver.updates;
   const enc = device.createCommandEncoder();
   // On a load change: two extra state iterations so the accuracy gate reopens quickly, and a fresh step scale
   // (it has shrunk to ~0 once the design has settled), so the optimizer follows the load during a drag.
   if (pendingLoad) device.queue.writeBuffer(solver.fine.S, 126 * 4, new Float32Array([solver.fine.o.scaleMax]));
   const extra = pendingLoad ? [...solver.loadOps(load), ...solver.fine.stateOps(2)] : [];
+  const isLoad = pendingLoad;
   pendingLoad = false;
-  if (running) solver.encodeFrame(enc, extra);
+  // a load-change frame trades one design update for the extra state iterations, so dragging keeps the frame rate
+  if (didRun) { solver.updates = isLoad ? Math.max(1, kUsed - 1) : kUsed; solver.encodeFrame(enc, extra); solver.updates = kUsed; }
   else if (extra.length) solver.fine.encode(enc, [{ name: 'load', ops: extra }]);
   let target, doRb = false;
   if (READBACK) {
@@ -115,6 +155,7 @@ function loop() {
   pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.draw(3); pass.end();
   const bpr = Math.ceil(rbW * 4 / 256) * 256;
   if (doRb) enc.copyTextureToBuffer({ texture: rbTex }, { buffer: rbBuf, bytesPerRow: bpr }, [rbW, rbH]);
+  const tSubmit = performance.now();
   device.queue.submit([enc.finish()]);
   if (doRb) {
     rbBusy = true;
@@ -126,7 +167,10 @@ function loop() {
     });
   }
   inflight++;
-  device.queue.onSubmittedWorkDone().then(() => { inflight--; if (running) frames++; });
+  device.queue.onSubmittedWorkDone().then(() => {
+    inflight--;
+    if (didRun) { frames++; if (!isLoad) adaptUpdates(performance.now() - tSubmit, kUsed); } // drag frames are not representative
+  });
   const now = performance.now();
   if (now - fpsT0 > 500) { fps = frames * 1000 / (now - fpsT0); frames = 0; fpsT0 = now; showStatus(); }
 }
@@ -147,7 +191,7 @@ async function readStats() {
   showStatus();
 }
 function showStatus() {
-  $('status').textContent = running ? `${fps.toFixed(0)} frames/s · ${solver.updates} updates/frame` + (volFrac != null ? ` · ${(100 * volFrac).toFixed(1)}% material` : '') : 'paused';
+  $('status').textContent = running ? `${fps.toFixed(0)} frames/s · ${solver.updates} update${solver.updates > 1 ? "s" : ""}/frame` + (volFrac != null ? ` · ${(100 * volFrac).toFixed(1)}% material` : '') : 'paused';
 }
 
 // ---- overlay: clamped edge and the draggable load
@@ -197,7 +241,7 @@ function syncInputs() {
 function syncDetail(apply) {
   const g = gammaOf(+$('detail').value);
   $('detailOut').textContent = 'γ ' + (g >= 0.01 ? g.toFixed(2) : g >= 0.001 ? g.toFixed(3) : g.toFixed(4));
-  if (apply && solver) { solver.fine.setParams({ gamma: g }); } // programs rebuild with the new weight
+  if (apply && solver) { solver.fine.setParams({ gamma: g }); adaptWarm = 4; blockedK = Infinity; } // programs rebuild with the new weight
 }
 $('detail').addEventListener('input', () => syncDetail(false));
 $('detail').addEventListener('change', () => syncDetail(true));
