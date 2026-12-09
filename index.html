@@ -110,10 +110,11 @@
       and shrinks when only the shortest one does. This majorize&ndash;minimize step runs twice on the same frozen stresses, then the stiffness is updated and the next update starts.</p>
 
     <h2>Per frame</h2>
-    <p>Two updates per frame, each one V-cycle plus two design steps, everything on the GPU in WebGPU compute shaders. The step choice and the accuracy check are made on the GPU,
-      so the CPU never waits for a result. When you drag the load only \(f\) changes: the next V-cycle adapts \(u\), the gradient changes, and the design flows toward the new optimum.
-      Small moves settle in a second or two; large rearrangements take a few seconds, because the frozen-stress bound only lets a member that carries load thin out gradually
-      while a new one grows.</p>
+    <p>Each frame runs as many updates as fit in about 12&nbsp;ms of GPU time (measured continuously, so the page holds 60 frames per second on any device); each update is one V-cycle
+      plus two design steps, everything on the GPU in WebGPU compute shaders. The step choice and the accuracy check are made on the GPU, so the CPU never waits for a result.
+      When you drag the load only \(f\) changes: that frame spends two extra V-cycles bringing \(u\) up to date and restarts the step scale \(\tau\), so the design starts following
+      the load right away. Small moves settle in a second or two; large rearrangements take a few seconds, because the frozen-stress bound only lets a member that carries load thin out
+      gradually while a new one grows.</p>
   </section>
 </main>
 <script type="module" src="./demo/main.js"></script>
