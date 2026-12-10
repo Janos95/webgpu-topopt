@@ -6,11 +6,19 @@ import { VolumeRendererFast } from '../src/render3d_fast.js';
 const qs = new URLSearchParams(location.search);
 const $ = id => document.getElementById(id);
 
-// grid: ?n=<nely> gives a 2n x n x n grid (default 128 -> 256x128x128; 256 -> 512x256x256)
-const NY = [32, 64, 128, 192, 256].includes(+qs.get('n')) ? +qs.get('n') : 128, NX = 2 * NY, NZ = NY;
+// grid: ?n=<nely> gives a 2n x n x n grid. Default 512x256x256 (~2.7 GiB of GPU memory, largest buffer ~400 MiB);
+// when that does not fit (buffer limits, out-of-memory, lost device) the page reloads with ?n=128&fb=1.
+const EXPLICIT_N = [32, 64, 128, 192, 256].includes(+qs.get('n'));
+const NY = EXPLICIT_N ? +qs.get('n') : 256, NX = 2 * NY, NZ = NY;
+let started = false;
+function fallback(why) {
+  console.warn('512x256x256 does not fit on this GPU (' + why + '); falling back to 256x128x128');
+  const q = new URLSearchParams(location.search); q.set('n', '128'); q.set('fb', '1');
+  location.replace('?' + q.toString());
+}
 const resSel = $('res');
 resSel.value = String(NY);
-resSel.addEventListener('change', () => { const q = new URLSearchParams(location.search); q.set('n', resSel.value); location.search = q.toString(); });
+resSel.addEventListener('change', () => { const q = new URLSearchParams(location.search); q.set('n', resSel.value); q.delete('fb'); location.search = q.toString(); });
 
 // scenes in normalized coordinates (domain 2 x 1 x 1, y up); detail = perimeter weight on a log scale
 const corners4 = f => [[0, 0], [0, 1], [1, 0], [1, 1]].map(([a, b]) => ({ rect: f(a, b) }));
@@ -65,7 +73,13 @@ async function init() {
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
   if (!adapter) return fail('No WebGPU adapter available.');
   device = await requestDevice3D(adapter);
-  device.lost.then(i => { busy = true; running = false; fail('GPU device lost: ' + i.message + (NY >= 192 ? ' Try a smaller grid.' : '')); });
+  device.lost.then(i => {
+    busy = true; running = false;
+    if (!EXPLICIT_N && !started) return fallback('device lost: ' + i.message);
+    fail('GPU device lost: ' + i.message + (NY >= 192 ? ' Try a smaller grid.' : ''));
+  });
+  const need = 3 * (NX + 1) * (NY + 1) * (NZ + 1) * 4; // one nodal vector, the largest buffer
+  if (!EXPLICIT_N && (device.limits.maxBufferSize < need || device.limits.maxStorageBufferBindingSize < need)) return fallback('buffer limits');
   // frame GPU time from timestamp queries when available (wall time from submit to completion otherwise)
   if (device.features.has('timestamp-query')) {
     TS.qs = device.createQuerySet({ type: 'timestamp', count: 2 });
@@ -78,10 +92,16 @@ async function init() {
   else { ctx = canvas.getContext('webgpu'); ctx.configure({ device, format, alphaMode: 'opaque' }); }
   msg.textContent = `Allocating the ${NX}×${NY}×${NZ} grid…`;
   await new Promise(r => setTimeout(r, 0));
+  if (!EXPLICIT_N) { device.pushErrorScope('out-of-memory'); device.pushErrorScope('validation'); }
   solver = new TopOpt3DFast(device, NX, NY, NZ, { volPenalty: 20, eps: 1, gamma: gammaOf(SCENES[sceneKey].detail) });
   resize();
   new ResizeObserver(() => { clearTimeout(resize.t); resize.t = setTimeout(resize, 150); }).observe(stage);
   await startScene(sceneKey);
+  if (!EXPLICIT_N) {
+    const ve = await device.popErrorScope(), oom = await device.popErrorScope();
+    if (oom || ve) return fallback((oom || ve).message);
+  }
+  started = true;
   $('toggle').disabled = false; $('restart').disabled = false;
   requestAnimationFrame(loop);
   setInterval(readStats, 500);
@@ -223,6 +243,7 @@ function showStatus() {
   const parts = [running ? `${fps.toFixed(0)} frames/s · ${updRate.toFixed(0)} updates/s` : 'paused',
     `update ${updates}`];
   if (stats && isFinite(stats.volFrac)) parts.push(`${(100 * stats.volFrac).toFixed(1)}% material`);
+  if (qs.get('fb') === '1') parts.push('512×256×256 did not fit on this GPU');
   $('status').textContent = parts.join(' · ');
   window.__demo = { sdsMask: solver.o.sdsMask, load, fps, rafRate, budget, kf, cEst, rEst, encEma, updRate, updates, stats, sceneKey, NX, NY, NZ, elapsed: (performance.now() - startT) / 1000 };
 }
