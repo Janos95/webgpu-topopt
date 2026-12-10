@@ -2555,6 +2555,34 @@ fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: ve
 }`;
 }
 
+// Moving the prescribed load pad: the pad is a constraint laid over the design, not part of it. 'restore' writes
+// back the design values that were under the previous pad box; 'save' stores the values under the new box and then
+// sets the box to solid. Box-local index j = x + sx * (y + sy * z).
+export function padMoveShader(designStruct, mode) {
+  const restore = mode === 'restore';
+  return /* wgsl */`
+${designStruct}
+struct PMU { ox0: u32, ox1: u32, oy0: u32, oy1: u32, oz0: u32, oz1: u32, oen: u32, op: u32,
+             nx0: u32, nx1: u32, ny0: u32, ny1: u32, nz0: u32, nz1: u32, nen: u32, np: u32 };
+@group(0) @binding(0) var<uniform> P: U;
+@group(0) @binding(1) var<storage, read_write> PHI: array<f32>;
+@group(0) @binding(2) var<storage, read_write> SAVE: array<f32>;
+@group(0) @binding(9) var<uniform> PM: PMU;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {
+  let j = g.x + g.y * nw.x * 256u;
+  ${restore
+    ? 'let en = PM.oen; let x0 = PM.ox0; let x1 = PM.ox1; let y0 = PM.oy0; let y1 = PM.oy1; let z0 = PM.oz0; let z1 = PM.oz1;'
+    : 'let en = PM.nen; let x0 = PM.nx0; let x1 = PM.nx1; let y0 = PM.ny0; let y1 = PM.ny1; let z0 = PM.nz0; let z1 = PM.nz1;'}
+  if (en == 0u) { return; }
+  let sx = x1 - x0 + 1u; let sy = y1 - y0 + 1u; let sz = z1 - z0 + 1u;
+  if (j >= sx * sy * sz) { return; }
+  let ex = x0 + j % sx; let ey = y0 + (j / sx) % sy; let ez = z0 + j / (sx * sy);
+  let i = (ez * P.ney + ey) * P.nex + ex;
+  ${restore ? 'PHI[i] = SAVE[j];' : 'SAVE[j] = PHI[i]; PHI[i] = 1.0;'}
+}`;
+}
+
 // D1. Fused sds_grad + optional active-set mask P_F + exact wide 1D X-blur + optional dobj
 export function gradBlurXShader(designStruct, helpers, {
   passes = 5, w = 0.24, sdsMask = false, doObj = false, bz = 16,

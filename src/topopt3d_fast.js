@@ -259,6 +259,8 @@ export class TopOpt3DFast extends TopOpt3D {
     this.loadU = this.device.createBuffer({ size: 48, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.padU = this.device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.device.queue.writeBuffer(this.padU, 0, new Uint32Array(8));
+    this.padMoveU = this.device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.padSave = null; this.padPrev = null;
 
     this.E = this.buf((o.packE ? lv0.neP : N) * F);
     const K0 = computeK0_3d(o.nu);
@@ -407,7 +409,7 @@ export class TopOpt3DFast extends TopOpt3D {
     this.updateLoadPad();
     if (this.useLoadPad && this.iter > 0) {
       const enc = this.device.createCommandEncoder();
-      this.encode(enc, [{ name: 'pad', ops: [this.opStampLoadPad(), this.interpOp(), ...this.hierarchyOps()] }]);
+      this.encode(enc, [{ name: 'pad', ops: [...this.opMovePad(), this.interpOp(), ...this.hierarchyOps()] }]);
       this.device.queue.submit([enc.finish()]);
       this.device.queue.writeBuffer(this.S, WF.SL_FAST.DOBJ_DIRTY * 4, new Float32Array([1]));
     }
@@ -441,6 +443,18 @@ export class TopOpt3DFast extends TopOpt3D {
     const wx = Math.min(nwg, 32768), wy = Math.ceil(nwg / wx);
     return this.op3D('f3_stamppad', () => WF.stampPadShader(W3.designStruct),
       this.dpWords(), { 1: this.phi }, wx, wy, 1, { 8: this.padU });
+  }
+  // restore the design under the previous pad, save the design under the new one and make it solid (see padMoveShader)
+  opMovePad() {
+    const pad = Math.max(1, Math.round(this.o.loadPad || 0));
+    const cap = this.nelx * this.nelz * pad;
+    if (!this.padSave || this.padSaveCap < cap) { this.padSave?.destroy(); this.padSave = this.buf(cap * 4); this.padSaveCap = cap; }
+    const box = b => b ? [b.x0, b.x1, b.y0, b.y1, b.z0, b.z1, 1, 0] : [0, 0, 0, 0, 0, 0, 0, 0];
+    this.device.queue.writeBuffer(this.padMoveU, 0, new Uint32Array([...box(this.padPrev), ...box(this.padBox)]));
+    this.padPrev = this.padBox ? { ...this.padBox } : null;
+    const nwg = Math.max(1, Math.ceil(cap / 256)), wx = Math.min(nwg, 32768), wy = Math.ceil(nwg / wx);
+    return ['restore', 'save'].map(m => this.op3D(`f3_padmove_${m}`, () => WF.padMoveShader(W3.designStruct, m),
+      this.dpWords(), { 1: this.phi, 2: this.padSave }, wx, wy, 1, { 9: this.padMoveU }));
   }
   loadOps(load) { this.setPatchLoad(load); return []; }
   setPhi(arr) {
@@ -1097,7 +1111,12 @@ fn dpsi(x: f32) -> f32 { return 2.0 * x * (1.0 - x) * (1.0 - 2.0 * x); }
     this.device.queue.writeBuffer(this.S, (SL.STATE + 48) * 4, new Float32Array([1, 0, 0]));
     if (this.lastFy !== undefined) this.initDynScalesFromFy(this.lastFy);
     this.updateLoadPad();
-    if (this.useLoadPad) await this.submit([{ name: 'pad', ops: [this.opStampLoadPad()] }], { read: false });
+    this.padPrev = null; // phi was just re-initialized: nothing to restore
+    if (this.useLoadPad) {
+      await this.submit([{ name: 'pad', ops: this.opMovePad() }], { read: false });
+      // under the initial pad there was never any design (only the uniform start value): moving away leaves void
+      const e = this.device.createCommandEncoder(); e.clearBuffer(this.padSave); this.device.queue.submit([e.finish()]);
+    }
     await this.rebuild();
     await this.tightSolve(1e-6, 400);
     const r = await this.submit([{ name: 's', ops: this.auditEvalOps() }]);
