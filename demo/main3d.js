@@ -42,6 +42,8 @@ const MANUAL_K = qs.has('k') ? Math.max(0.1, Math.min(16, +qs.get('k') || 1)) : 
 // The budget itself shrinks when frames get dropped (fewer frames than requestAnimationFrame offers, e.g. on a
 // 120 Hz display or when the browser needs GPU time of its own) and grows back toward TARGET_MS otherwise.
 const TARGET_MS = +(qs.get('budget') || 12.5);
+// the solver always gets at least SOLVER_SHARE times the render's GPU time, so slow rendering cannot starve it
+const SOLVER_SHARE = 3, MAXPIX = +(qs.get('maxpix') || 1.0e6);
 let budget = TARGET_MS, rafCount = 0, rafRate = 60;
 let kf = MANUAL_K ?? 1, acc = 0, cEst = null, rEst = null, encEma = null;
 // ?readback=1: render into a buffer and blit through a 2D canvas (headless browsers without a GPU swap chain)
@@ -135,7 +137,10 @@ async function startScene(key) {
 function resize() {
   const r = stage.getBoundingClientRect(), dpr = Math.min(devicePixelRatio || 1, 2);
   let W = Math.max(64, Math.round(r.width * dpr)), H = Math.max(36, Math.round(r.height * dpr));
-  const s = Math.min(1, 1920 / W, 1080 / H); W = Math.round(W * s); H = Math.round(H * s);
+  // the ray marcher's cost scales with pixels (and is highest while the early design is still gray), so the internal
+  // resolution is capped at ~1 megapixel (?maxpix=) and the canvas is upscaled; on a 2x display this keeps rendering
+  // at a quarter of the cost
+  const s = Math.min(1, Math.sqrt(MAXPIX / (W * H))); W = Math.round(W * s); H = Math.round(H * s);
   overlay.width = Math.round(r.width * dpr); overlay.height = Math.round(r.height * dpr);
   if (R && R.W === W && R.H === H) return;
   canvas.width = W; canvas.height = H;
@@ -152,7 +157,7 @@ function adaptUpdates(ms, k) {
   if (k === 0) { rEst = rEst === null ? ms : 0.9 * rEst + 0.1 * ms; return; }
   const c = Math.max(0.1, (ms - (rEst ?? 1)) / k);
   cEst = cEst === null ? c : 0.9 * cEst + 0.1 * c;
-  if (MANUAL_K === null) kf = Math.min(16, Math.max(0.1, (budget - (rEst ?? 1)) / cEst));
+  if (MANUAL_K === null) kf = Math.min(16, Math.max(0.1, (budget - (rEst ?? 1)) / cEst, SOLVER_SHARE * (rEst ?? 1) / cEst));
 }
 
 function loop(t) {
