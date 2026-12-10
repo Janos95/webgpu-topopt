@@ -20,17 +20,16 @@ const resSel = $('res');
 resSel.value = String(NY);
 resSel.addEventListener('change', () => { const q = new URLSearchParams(location.search); q.set('n', resSel.value); q.delete('fb'); location.search = q.toString(); });
 
-// scenes in normalized coordinates (domain 2 x 1 x 1, y up); detail = perimeter weight on a log scale
+// scenes in normalized coordinates (domain 2 x 1 x 1, y up); gamma tuned for PRW (eps=0.95, r < 1/8 at 512)
 const corners4 = f => [[0, 0], [0, 1], [1, 0], [1, 1]].map(([a, b]) => ({ rect: f(a, b) }));
 const SCENES = {
-  base: { name: 'Cantilever', supports: [{ rect: [0, 0, 0, 0, 1, 1] }], load: { cx: 0.92, cy: 0.5, cz: 0.5, w: 0.06, F: 1 }, detail: 0.3,
+  base: { name: 'Cantilever', supports: [{ rect: [0, 0, 0, 0, 1, 1] }], load: { cx: 0.92, cy: 0.5, cz: 0.5, w: 0.06, F: 1 }, gamma: 0.35,
     cam: { el: 0.36, dist: 3.1 } },
   corners: { name: 'Four corner supports', supports: corners4((a, b) => [0, a ? 0.82 : 0, b ? 0.82 : 0, 0, a ? 1 : 0.18, b ? 1 : 0.18]),
-    load: { cx: 0.92, cy: 0.5, cz: 0.5, w: 0.06, F: 1 }, detail: 0.45, cam: { el: 0.36, dist: 3.1 } },
+    load: { cx: 0.92, cy: 0.5, cz: 0.5, w: 0.06, F: 1 }, gamma: 0.18, cam: { el: 0.36, dist: 3.1 } },
   deck: { name: 'Bridge deck', supports: corners4((a, b) => [a ? 0.95 : 0, 0, b ? 0.9 : 0, a ? 1 : 0.05, 0, b ? 1 : 0.1]),
-    load: { cx: 0.5, cy: 1, cz: 0.5, w: 0.96, wz: 0.96, F: 1 }, detail: 0.3, cam: { el: 0.30, dist: 3.8 } },
+    load: { cx: 0.5, cy: 1, cz: 0.5, w: 0.96, wz: 0.96, F: 1 }, gamma: 0.14, loadPad: 2, cam: { el: 0.30, dist: 3.8 } },
 };
-const gammaOf = t => 0.05 * (0.0002 / 0.05) ** t;
 let sceneKey = SCENES[qs.get('scene')] ? qs.get('scene') : 'base';
 const sceneSel = $('scene');
 sceneSel.value = sceneKey;
@@ -55,15 +54,9 @@ let updates = 0, updT0 = performance.now(), updRate = 0, updCount = 0, stats = n
 // camera: drag = orbit, wheel = zoom (?orbit=1: slow automatic orbit until the first drag)
 const cam = { az: 0.75, el: 0.36, dist: 3.1, fov: 32 };
 let autoOrbit = qs.get('orbit') === '1', lastT = performance.now();
-// load: moved with the gizmo. After a move the design step runs without the active-set mask for a while: with
-// E(phi) = Emin + phi^3 empty cells have zero compliance gradient, so the masked step cannot grow material toward a
-// load that now sits in empty space; the unmasked (blurred) step can. Steps are still accepted only when they lower
-// the surrogate, so the iteration stays monotone. The mask (better late convergence) comes back on once the
-// objective has stalled: less than STALL_REL relative improvement over the last STALL_UPD updates (at least
-// MIN_OFF_UPDATES after the last move). A fixed 300 updates was too short at 512x256x256: the design was still
-// moving and then crawled (profiled in scratch/me/loadmove).
-const STALL_UPD = 100, STALL_REL = 0.005, MIN_OFF_UPDATES = 150;
-let load = null, pendingLoad = false, encoded = 0, maskOffAt = -1, jHist = [];
+// load: moved with the gizmo. PRW has no [0, 1] box constraint or active-set mask, so the smoothed gradient
+// propagates growth into empty space directly without mask switching.
+let load = null, pendingLoad = false;
 
 const TS = { qs: null, res: null, free: [] };
 // an empty compute pass that only writes a timestamp (start or end of the frame's GPU work)
@@ -96,9 +89,14 @@ async function init() {
   msg.textContent = `Allocating the ${NX}×${NY}×${NZ} grid…`;
   await new Promise(r => setTimeout(r, 0));
   if (!EXPLICIT_N) { device.pushErrorScope('out-of-memory'); device.pushErrorScope('validation'); }
-  // adaptiveState 2: a second state step in updates where the design is waiting for the state (gate closed); after a
-  // load move this halves the updates the design needs to follow (profiled in scratch/me/loadmove)
-  solver = new TopOpt3DFast(device, NX, NY, NZ, { volPenalty: 20, eps: 1, adaptiveState: 2, gamma: gammaOf(SCENES[sceneKey].detail) });
+  // PRW material model: quadratic volume + max(phi,0)^2 stiffness (prwFloor0 prevents negative-phase ghost material
+  // when dragging a free load into empty space), eps=0.95 gives ~2.8-cell interfaces so smooth: 0 needs no blur.
+  // adaptiveState 2: a second state step when the gate is closed, speeding load-move tracking.
+  const sc0 = SCENES[sceneKey];
+  solver = new TopOpt3DFast(device, NX, NY, NZ, {
+    model: 'prw', prwFloor0: true, volPenalty: 36, eps: 0.95, adaptiveState: 2,
+    gamma: sc0.gamma, loadPad: sc0.loadPad || 0,
+  });
   resize();
   new ResizeObserver(() => { clearTimeout(resize.t); resize.t = setTimeout(resize, 150); }).observe(stage);
   await startScene(sceneKey);
@@ -119,15 +117,12 @@ async function startScene(key) {
   const sc = SCENES[key];
   msg.textContent = 'Setting up the scene…'; msg.style.display = 'grid';
   await new Promise(r => setTimeout(r, 0));
-  solver.setParams({ gamma: gammaOf(sc.detail), sdsMask: true });
+  solver.setParams({ gamma: sc.gamma, loadPad: sc.loadPad || 0 });
   solver.setScene({ supports: sc.supports.map(s => ({ ...s, fix: 'xyz' })) });
   load = { ...sc.load }; pendingLoad = false;
   solver.setPatchLoad(load);
   await solver.init();
-  // compile both design-step variants now, so the first load move does not stall a frame
-  solver.setParams({ sdsMask: false }); solver.phasesMM();
-  solver.setParams({ sdsMask: true }); solver.phasesMM();
-  encoded = 0; maskOffAt = -1; jHist = [];
+  solver.phasesMM();
   Object.assign(cam, sc.cam);
   updates = 0; stats = null; startT = performance.now();
   acc = 0;
@@ -148,7 +143,8 @@ function resize() {
   if (R && R.W === W && R.H === H) return;
   canvas.width = W; canvas.height = H;
   const old = R;
-  R = new VolumeRendererFast(device, solver, { width: W, height: H, smooth: 1 });
+  // ?look=classic: the earlier flat shading instead of the studio look (soft shadow, ambient occlusion, floor)
+  R = new VolumeRendererFast(device, solver, { width: W, height: H, smooth: 0, look: qs.get('look') === 'classic' ? 'classic' : 'studio' });
   if (old) for (const v of Object.values(old)) if (v instanceof GPUBuffer || v instanceof GPUTexture) v.destroy();
   if (READBACK) { rbBuf?.destroy(); rbBuf = device.createBuffer({ size: W * H * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }); rbBusy = false; }
   viewDirty = true;
@@ -172,9 +168,8 @@ function loop(t) {
   if (busy || !R || inflight >= 2) return;
   if (pendingLoad) {
     solver.setPatchLoad(load);
-    if (solver.o.sdsMask) solver.setParams({ sdsMask: false });
-    maskOffAt = encoded; jHist = []; pendingLoad = false; viewDirty = true;
-  } else if (!solver.o.sdsMask && !drag?.axis && encoded - maskOffAt > MIN_OFF_UPDATES && stalled()) solver.setParams({ sdsMask: true });
+    pendingLoad = false; viewDirty = true; R.needVolume = true;
+  }
   if (!running && !viewDirty) return;
   let kUsed = 0;
   if (running) { acc += kf; kUsed = Math.floor(acc); acc -= kUsed; }
@@ -183,7 +178,6 @@ function loop(t) {
   const tsBuf = running && TS.qs ? TS.free.pop() : null;
   if (tsBuf) stamp(enc, 0);
   for (let k = 0; k < kUsed; k++) solver.encodeStep(enc);
-  encoded += kUsed;
   R.setView(cam, load, SCENES[sceneKey].supports);
   // the volume (display blur, gradient, bricks) is rebuilt only when phi changed; camera-only frames just march
   const volume = kUsed > 0 || R.needVolume !== false;
@@ -242,20 +236,9 @@ async function readStats() {
   await statsBuf.mapAsync(GPUMapMode.READ);
   const S = new Float32Array(statsBuf.getMappedRange().slice(0));
   statsBuf.unmap();
-  if (!busy) {
-    stats = solver.objFromS(S);
-    if (isFinite(stats.J) && stats.J > 0) { jHist.push({ u: updates, J: stats.J }); if (jHist.length > 64) jHist.shift(); }
-  }
+  if (!busy) stats = solver.objFromS(S);
   statsBusy = false;
   showStatus();
-}
-// objective stalled: the newest J sample improved by less than STALL_REL on the newest sample >= STALL_UPD updates older
-function stalled() {
-  if (jHist.length < 2) return false;
-  const now = jHist[jHist.length - 1];
-  let old = null;
-  for (let i = jHist.length - 2; i >= 0; i--) if (now.u - jHist[i].u >= STALL_UPD) { old = jHist[i]; break; }
-  return old !== null && (old.J - now.J) / now.J < STALL_REL;
 }
 function showStatus() {
   if (!solver) return;
@@ -264,7 +247,7 @@ function showStatus() {
   if (stats && isFinite(stats.volFrac)) parts.push(`${(100 * stats.volFrac).toFixed(1)}% material`);
   if (qs.get('fb') === '1') parts.push('512×256×256 did not fit on this GPU');
   $('status').textContent = parts.join(' · ');
-  window.__demo = { sdsMask: solver.o.sdsMask, jHist: jHist.length, load, fps, rafRate, budget, kf, cEst, rEst, encEma, updRate, updates, stats, sceneKey, NX, NY, NZ, elapsed: (performance.now() - startT) / 1000 };
+  window.__demo = { model: solver.o.model, loadPad: solver.o.loadPad, load, fps, rafRate, budget, kf, cEst, rEst, encEma, updRate, updates, stats, sceneKey, NX, NY, NZ, elapsed: (performance.now() - startT) / 1000 };
 }
 
 // ---- camera basis (as in VolumeRendererFast.setView) and projection to CSS pixels of the stage

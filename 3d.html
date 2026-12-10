@@ -52,8 +52,8 @@
     <span class="status" id="status"></span>
   </div>
   <div class="note">
-    <p>Drag the load's handles to move it (the arrows move it along one axis, the center dot in the view plane). Drag anywhere else to orbit, scroll to zoom. Each frame shows the optimizer's current design, drawn directly as a volume (lightly smoothed for display, never thresholded or cleaned up).</p>
-    <p>The solver is the 3D version of the <a href="./">2D demo</a>: one multigrid-preconditioned CG step for the elasticity state per update, then a majorize&ndash;minimize design step on an upper bound that needs no extra solve. The page runs as many updates per frame as fit in about 14&nbsp;ms of GPU time, and at least one. The default 512×256×256 grid (34 million elements, 100 million unknowns) needs about 3&nbsp;GB of GPU memory; on smaller GPUs the page falls back to 256×128×128.</p>
+    <p>Drag the load's handles to move it (the arrows move it along one axis, the center dot in the view plane). Drag anywhere else to orbit, scroll to zoom. Each frame shows the optimizer's current design, drawn directly as a volume (not smoothed, thresholded or cleaned up).</p>
+    <p>The design is a phase field following the model of Penzler, Rumpf and Wirth (material cost and stiffness both quadratic in the phase, Modica&ndash;Mortola perimeter with interfaces about three cells wide, no bound constraints). On the bridge, the deck under the load is a solid plate that moves with the load. The solver is the 3D version of the <a href="./">2D demo</a>: one multigrid-preconditioned CG step for the elasticity state per update, then a majorize&ndash;minimize design step on an upper bound that needs no extra solve. The page runs as many updates per frame as fit in about 14&nbsp;ms of GPU time, and at least one. The default 512×256×256 grid (34 million elements, 100 million unknowns) needs about 3&nbsp;GB of GPU memory; on smaller GPUs the page falls back to 256×128×128.</p>
     <p><a href="https://github.com/Janos95/webgpu-topopt">Source</a></p>
   </div>
 </main>
