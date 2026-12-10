@@ -6,21 +6,13 @@ import { VolumeRendererFast } from '../src/render3d_fast.js';
 const qs = new URLSearchParams(location.search);
 const $ = id => document.getElementById(id);
 
-// grid: ?n=<nely> gives a 2n x n x n grid. Default 512x256x256 (~2.7 GiB of GPU memory, largest buffer ~400 MiB);
-// when that does not fit (buffer limits, out-of-memory, lost device) the page reloads with ?n=128&fb=1.
-const EXPLICIT_N = [32, 64, 128, 192, 256].includes(+qs.get('n'));
-const NY = EXPLICIT_N ? +qs.get('n') : 256, NX = 2 * NY, NZ = NY;
-let started = false;
-function fallback(why) {
-  console.warn('512x256x256 does not fit on this GPU (' + why + '); falling back to 256x128x128');
-  const q = new URLSearchParams(location.search); q.set('n', '128'); q.set('fb', '1');
-  location.replace('?' + q.toString());
-}
+// grid: ?n=<nely> gives a 2n x n x n grid (default 512x256x256, ~2.7 GiB of GPU memory).
+const NY = [32, 64, 128, 192, 256].includes(+qs.get('n')) ? +qs.get('n') : 256, NX = 2 * NY, NZ = NY;
 const resSel = $('res');
 resSel.value = String(NY);
-resSel.addEventListener('change', () => { const q = new URLSearchParams(location.search); q.set('n', resSel.value); q.delete('fb'); location.search = q.toString(); });
+resSel.addEventListener('change', () => { const q = new URLSearchParams(location.search); q.set('n', resSel.value); location.search = q.toString(); });
 
-// scenes in normalized coordinates (domain 2 x 1 x 1, y up); gamma tuned for PRW (eps=0.95, r < 1/8 at 512)
+// scenes in normalized coordinates (domain 2 x 1 x 1, y up); gamma tuned for eps=0.95 (r < 1/8 at 512)
 const corners4 = f => [[0, 0], [0, 1], [1, 0], [1, 1]].map(([a, b]) => ({ rect: f(a, b) }));
 const SCENES = {
   base: { name: 'Cantilever', supports: [{ rect: [0, 0, 0, 0, 1, 1] }], load: { cx: 0.92, cy: 0.5, cz: 0.5, w: 0.06, F: 1 }, gamma: 0.35,
@@ -54,57 +46,44 @@ let updates = 0, updT0 = performance.now(), updRate = 0, updCount = 0, stats = n
 // camera: drag = orbit, wheel = zoom (?orbit=1: slow automatic orbit until the first drag)
 const cam = { az: 0.75, el: 0.36, dist: 3.1, fov: 32 };
 let autoOrbit = qs.get('orbit') === '1', lastT = performance.now();
-// load: moved with the gizmo. PRW has no [0, 1] box constraint or active-set mask, so the smoothed gradient
-// propagates growth into empty space directly without mask switching.
+// load: moved with the gizmo; the unconstrained phase field grows directly toward the new load
 let load = null, pendingLoad = false;
 
 const TS = { qs: null, res: null, free: [] };
 // an empty compute pass that only writes a timestamp (start or end of the frame's GPU work)
 function stamp(enc, i) { enc.beginComputePass({ timestampWrites: i ? { querySet: TS.qs, endOfPassWriteIndex: 1 } : { querySet: TS.qs, beginningOfPassWriteIndex: 0 } }).end(); }
 
-function fail(text) { msg.textContent = text; msg.style.display = 'grid'; }
+let failed = false;
+function fail(text) { failed = true; busy = true; running = false; msg.textContent = text; msg.style.display = 'grid'; }
 
 async function init() {
   if (!navigator.gpu) return fail('This demo needs WebGPU (Chrome, Edge or Safari 26+ on a desktop GPU).');
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
   if (!adapter) return fail('No WebGPU adapter available.');
   device = await requestDevice3D(adapter);
-  device.lost.then(i => {
-    busy = true; running = false;
-    if (!EXPLICIT_N && !started) return fallback('device lost: ' + i.message);
-    fail('GPU device lost: ' + i.message + (NY >= 192 ? ' Try a smaller grid.' : ''));
-  });
-  const need = 3 * (NX + 1) * (NY + 1) * (NZ + 1) * 4; // one nodal vector, the largest buffer
-  if (!EXPLICIT_N && (device.limits.maxBufferSize < need || device.limits.maxStorageBufferBindingSize < need)) return fallback('buffer limits');
+  device.lost.then(i => fail('GPU device lost: ' + i.message + (NY >= 192 ? ' Try a smaller grid from the Grid selector.' : '')));
   // frame GPU time from timestamp queries when available (wall time from submit to completion otherwise)
   if (device.features.has('timestamp-query')) {
     TS.qs = device.createQuerySet({ type: 'timestamp', count: 2 });
     TS.res = device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
     TS.free = [0, 1, 2, 3].map(() => device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
   }
-  device.onuncapturederror = e => console.error('GPU error:', e.error?.message);
+  device.onuncapturederror = e => {
+    console.error('GPU error:', e.error?.message);
+    if (busy && !failed) fail(`Could not allocate the ${NX}×${NY}×${NZ} grid on this GPU. Try a smaller grid from the Grid selector.`);
+  };
   format = READBACK ? 'rgba8unorm' : navigator.gpu.getPreferredCanvasFormat();
   if (READBACK) ctx = canvas.getContext('2d');
   else { ctx = canvas.getContext('webgpu'); ctx.configure({ device, format, alphaMode: 'opaque' }); }
   msg.textContent = `Allocating the ${NX}×${NY}×${NZ} grid…`;
   await new Promise(r => setTimeout(r, 0));
-  if (!EXPLICIT_N) { device.pushErrorScope('out-of-memory'); device.pushErrorScope('validation'); }
-  // PRW material model: quadratic volume + max(phi,0)^2 stiffness (prwFloor0 prevents negative-phase ghost material
-  // when dragging a free load into empty space), eps=0.95 gives ~2.8-cell interfaces so smooth: 0 needs no blur.
-  // adaptiveState 2: a second state step when the gate is closed, speeding load-move tracking.
+  // Phase-field solver defaults (volPenalty=36, eps=0.95, adaptiveState=2); only scene-specific gamma and loadPad vary.
   const sc0 = SCENES[sceneKey];
-  solver = new TopOpt3DFast(device, NX, NY, NZ, {
-    model: 'prw', prwFloor0: true, volPenalty: 36, eps: 0.95, adaptiveState: 2,
-    gamma: sc0.gamma, loadPad: sc0.loadPad || 0,
-  });
+  solver = new TopOpt3DFast(device, NX, NY, NZ, { gamma: sc0.gamma, loadPad: sc0.loadPad || 0 });
   resize();
   new ResizeObserver(() => { clearTimeout(resize.t); resize.t = setTimeout(resize, 150); }).observe(stage);
   await startScene(sceneKey);
-  if (!EXPLICIT_N) {
-    const ve = await device.popErrorScope(), oom = await device.popErrorScope();
-    if (oom || ve) return fallback((oom || ve).message);
-  }
-  started = true;
+  if (failed) return;
   $('toggle').disabled = false; $('restart').disabled = false;
   requestAnimationFrame(loop);
   setInterval(readStats, 500);
@@ -126,6 +105,7 @@ async function startScene(key) {
   Object.assign(cam, sc.cam);
   updates = 0; stats = null; startT = performance.now();
   acc = 0;
+  if (failed) return;
   msg.style.display = 'none';
   if (R) R.needVolume = true;
   viewDirty = true; busy = false;
@@ -245,9 +225,8 @@ function showStatus() {
   const parts = [running ? `${fps.toFixed(0)} frames/s · ${updRate.toFixed(0)} updates/s` : 'paused',
     `update ${updates}`];
   if (stats && isFinite(stats.volFrac)) parts.push(`${(100 * stats.volFrac).toFixed(1)}% material`);
-  if (qs.get('fb') === '1') parts.push('512×256×256 did not fit on this GPU');
   $('status').textContent = parts.join(' · ');
-  window.__demo = { model: solver.o.model, loadPad: solver.o.loadPad, load, fps, rafRate, budget, kf, cEst, rEst, encEma, updRate, updates, stats, sceneKey, NX, NY, NZ, elapsed: (performance.now() - startT) / 1000 };
+  window.__demo = { loadPad: solver.o.loadPad, load, fps, rafRate, budget, kf, cEst, rEst, encEma, updRate, updates, stats, sceneKey, NX, NY, NZ, elapsed: (performance.now() - startT) / 1000 };
 }
 
 // ---- camera basis (as in VolumeRendererFast.setView) and projection to CSS pixels of the stage
@@ -388,6 +367,9 @@ sceneSel.addEventListener('change', () => {
   const q = new URLSearchParams(location.search); q.set('scene', sceneSel.value); history.replaceState(null, '', '?' + q.toString());
   if (!busy) startScene(sceneSel.value).catch(e => fail('Error: ' + e.message));
 });
-init().catch(e => { console.error(e); fail('Error: ' + e.message); });
+init().catch(e => {
+  console.error(e);
+  if (!failed) fail(NY >= 192 ? `Could not allocate the ${NX}×${NY}×${NZ} grid (${e.message}). Try a smaller grid from the Grid selector.` : 'Error: ' + e.message);
+});
 // for automated tests: the gizmo's screen geometry in CSS pixels of the stage
 window.__gizmo = () => { const G = gizmoGeom(); return G && { c: G.c, tips: Object.fromEntries(G.axes.map(a => [a.axis, a.tip])) }; };

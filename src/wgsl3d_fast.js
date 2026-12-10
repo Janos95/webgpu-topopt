@@ -1,5 +1,9 @@
-// Fast f32 / Z-paired f16 WGSL kernels for 3D Q1 phase-field topology optimization (Phases 1, 3, 4).
-// Design goals:
+// Fast f32 / Z-paired f16 WGSL kernels for 3D Q1 Penzler-Rumpf-Wirth phase-field topology optimization.
+// Material model:
+//   - Stiffness E(phi) = emin + (e0 - emin) * max(phi, 0)^2, volume cost nun * phi^2,
+//     Modica-Mortola perimeter (double well phi^2 (1 - phi)^2 + gradient energy), unconstrained phi,
+//     optional prescribed solid (phi = 1) load pad with save/restore on move.
+// Implementation notes:
 //   - Works on standard requestDevice3D (no shader-f16, no subgroups required, <= 16 KiB workgroup storage, <= 8 storage buffers/stage).
 //   - Padded SoA nodal vectors: 3 contiguous planes [x | y | z] with X-stride aligned to 16 floats.
 //   - Optional Z-paired f16 storage via pack2x16float/unpack2x16float on u32 arrays with exact power-of-2 dynamic scaling.
@@ -8,22 +12,19 @@
 //   - Compact 4-bit/node Dirichlet mask (8 nodes per u32, ~17 MB at 512^3, L2-resident).
 //   - Exact Walsh-Hadamard modal K0 (195 FLOPs/elem apply, 143 FLOPs/elem energy, exact fp32 translation invariance).
 //   - On-the-fly exact 3x3 block-diagonal inverse from 8 incident element stiffnesses (no BI buffer).
-//   - Phase-4 fusions:
+//   - Kernel fusions:
 //       * fuseJac0='resid': fuses L0 jac0 pre-smooth into matvecResid (writes r0 + zTmp0 in one pass).
 //       * fuseJac0='onfly': computes pre-smooth on the fly inside residRestrict & blkJacobiProlong (eliminates jac0 + zTmp).
 //       * fuseCgEnergy: fused cgXpbyDot + energyDot with ping-pong pBufs (skips PIN & R reads when beta == 0).
 //       * fusePoolE: fused poolE(L0 -> L1) inside selectRelaxInterp.
-//   - Rediscretized arithmetic-mean coarse E pooling + optimized packed lower-triangle Cholesky on coarsest level.
+//   - Rediscretized arithmetic-mean coarse E pooling + packed lower-triangle Cholesky on coarsest level.
 
 export const WG = 256;
 
 export const SL_FAST = {
   DOBJ_DIRTY: 160,
-  SDS_REJ: 161,
-  SDS_CD: 162,
-  STATE2_RAN: 163,
-  SDS_RAN: 164,
-  // Phase-4 dynamic power-of-2 f16 scale slots (stored in S so audits auto-save/restore them)
+  STATE2_RAN: 161,
+  // Dynamic power-of-2 f16 scale slots (stored in S so audits auto-save/restore them)
   SC_R_CUR: 168,
   SC_Z_CUR: 169,
   SC_P_IN: 170,
@@ -34,12 +35,28 @@ export const SL_FAST = {
 };
 
 export const IND_GROUP = {
-  SDS: 0,
-  DESIGN: 1,
-  DOBJ: 2,
-  HIER: 3,
-  STATE2: 4,
+  DESIGN: 0,
+  DOBJ: 1,
+  STATE2: 2,
 };
+
+// Phase-field design uniform struct and material helpers
+export const DESIGN_STRUCT = /* wgsl */`
+struct U { nex: u32, ney: u32, nez: u32, n: u32,
+           emin: f32, e0: f32, nun: f32, gamn: f32,
+           eps: f32, mv: f32, sbase: u32, s0: f32,
+           s1: f32, s2: f32, s3: f32, gslot: u32,
+           gmax: f32, ffslot: u32, smax: f32, p0: u32 };`;
+export const MV_WORD = 9;
+export const NPARTS_WORD = 19;
+
+export const DESIGN_HELPERS = /* wgsl */`
+fn Ei(x: f32) -> f32 { let t = max(x, 0.0); return P.emin + (t * t) * (P.e0 - P.emin); }
+fn dEi(x: f32) -> f32 { let t = max(x, 0.0); return 2.0 * t * (P.e0 - P.emin); }
+fn d2Ei(x: f32) -> f32 { return select(0.0, 2.0 * (P.e0 - P.emin), x > 0.0); }
+fn psi(x: f32) -> f32 { return x * x * (1.0 - x) * (1.0 - x); }
+fn dpsi(x: f32) -> f32 { return 2.0 * x * (1.0 - x) * (1.0 - 2.0 * x); }
+`;
 
 export function pow2Floor(x) {
   if (!(x > 0) || !Number.isFinite(x)) return 1.0;
@@ -279,7 +296,7 @@ fn ${fnName}(ix: i32, iy: i32, iz: i32, nPlaneP: u32, invSc: f32) -> vec3f {
 // ---------------------------------------------------------------------------
 export function matvecResidShader(nu, {
   mode = 'matvec', analyticLoad = false, doJac0 = false, bz = 16,
-  f16X = false, f16Y = false, f16B = false, f16Z = false, f16E = false, eScale = 16384.0,
+  f16X = false, f16Y = false, f16B = false, f16Z = false, f16E = false, eScale = 2048.0,
   scXSlot = SL_FAST.SC_P_IN, scYSlot = SL_FAST.SC_R_CUR, scBSlot = SL_FAST.SC_R_CUR, scZSlot = SL_FAST.SC_Z_CUR,
   bScaleMul = 1.0,
 } = {}) {
@@ -488,7 +505,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
 //    Supports f32 or Z-paired f16 (each thread processes Z-pair 2*wid.z, 2*wid.z+1 when f16).
 // ---------------------------------------------------------------------------
 export function jac0Shader(nu, {
-  f16B = false, f16Y = false, f16E = false, eScale = 16384.0,
+  f16B = false, f16Y = false, f16E = false, eScale = 2048.0,
   scBSlot = SL_FAST.SC_R_CUR, scYSlot = SL_FAST.SC_Z_CUR, bScaleMul = 1.0,
 } = {}) {
   const usesPairZ = f16B || f16Y;
@@ -601,7 +618,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
 // ---------------------------------------------------------------------------
 export function blkJacobiProlongShader(nu, {
   doProlong = false, doDotRZ = false, fromZero = false, bz = 16,
-  f16X = false, f16B = false, f16Y = false, f16XC = false, f16E = false, eScale = 16384.0,
+  f16X = false, f16B = false, f16Y = false, f16XC = false, f16E = false, eScale = 2048.0,
   bScaleMul = 1.0,
 } = {}) {
   const usesX = !fromZero;
@@ -1010,7 +1027,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
 // ---------------------------------------------------------------------------
 export function residRestrictShader(nu, {
   fromZero = false, bzC = 8,
-  f16X = false, f16B = false, f16BC = false, f16E = false, eScale = 16384.0,
+  f16X = false, f16B = false, f16BC = false, f16E = false, eScale = 2048.0,
   bScaleMul = 1.0,
 } = {}) {
   const usesX = !fromZero;
@@ -1297,7 +1314,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
 // ---------------------------------------------------------------------------
 // 5. Element-centric z^T K z energy dot product (lean zero-spill!)
 // ---------------------------------------------------------------------------
-export function energyDotShader(nu, { bz = 16, f16Z = false, f16E = false, eScale = 16384.0, scZSlot = SL_FAST.SC_Z_CUR } = {}) {
+export function energyDotShader(nu, { bz = 16, f16Z = false, f16E = false, eScale = 2048.0, scZSlot = SL_FAST.SC_Z_CUR } = {}) {
   const invE = (1 / eScale).toPrecision(9);
   return /* wgsl */`
 struct GridU {
@@ -1393,7 +1410,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
 //     Note: when f16P, POUT writes pair (su[curOff + t], pv) on odd zLoad -> ZERO extra registers!
 // ---------------------------------------------------------------------------
 export function cgEnergyDotShader(nu, {
-  bz = 16, f16Z = false, f16P = false, f16R = false, f16E = false, eScale = 16384.0,
+  bz = 16, f16Z = false, f16P = false, f16R = false, f16E = false, eScale = 2048.0,
 } = {}) {
   const anyF16Node = f16Z || f16P || f16R;
   const invE = (1 / eScale).toPrecision(9);
@@ -1557,7 +1574,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
 //    VIN and VOUT ALWAYS stay f32! Supports Z-paired f16 for Z, E, AE (sqrt(AE)).
 // ---------------------------------------------------------------------------
 export function vUpdateAEStatsShader(nu, {
-  doUpdate = true, bz = 16, f16Z = false, f16E = false, eScale = 16384.0,
+  doUpdate = true, bz = 16, f16Z = false, f16E = false, eScale = 2048.0,
   f16AE = false, aeScale = 32768.0, scZSlot = SL_FAST.SC_Z_CUR,
 } = {}) {
   const invE = (1 / eScale).toPrecision(9);
@@ -1697,7 +1714,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
 // ---------------------------------------------------------------------------
 // 7. Coarse E Pooling (Rediscretization: E_C = 2 * mean(8 children) = 0.25 * sum)
 // ---------------------------------------------------------------------------
-export function poolEShader({ f16F = false, f16C = false, eScaleF = 16384.0, eScaleC = 8192.0 } = {}) {
+export function poolEShader({ f16F = false, f16C = false, eScaleF = 2048.0, eScaleC = 1024.0 } = {}) {
   const invF = (1 / eScaleF).toPrecision(9);
   const scC = eScaleC.toPrecision(9);
   if (!f16F && !f16C) {
@@ -1773,14 +1790,29 @@ fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: ve
 }`;
 }
 
-export function interpPackedEShader(designStruct, helpers, { eScale = 16384.0 } = {}) {
+export function interpEShader() {
+  return /* wgsl */`
+${DESIGN_STRUCT}
+@group(0) @binding(0) var<uniform> P: U;
+@group(0) @binding(1) var<storage, read> PHI: array<f32>;
+@group(0) @binding(2) var<storage, read_write> E: array<f32>;
+${DESIGN_HELPERS}
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {
+  let i = g.x + g.y * nw.x * 256u;
+  if (i >= P.n) { return; }
+  E[i] = Ei(PHI[i]);
+}`;
+}
+
+export function interpPackedEShader({ eScale = 2048.0 } = {}) {
   const scStr = eScale.toPrecision(9);
   return /* wgsl */`
-${designStruct}
+${DESIGN_STRUCT}
 @group(0) @binding(0) var<uniform> P: U;
 @group(0) @binding(1) var<storage, read> PHI: array<f32>;
 @group(0) @binding(2) var<storage, read_write> E: array<u32>;
-${helpers}
+${DESIGN_HELPERS}
 ${F16_HELPERS}
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {
@@ -2454,7 +2486,7 @@ fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: v
 }
 
 // ===========================================================================
-// Phase 3 + Phase 4: Fast 3D Design Step Kernels (lean zero-spill!)
+// Fast 3D Phase-Field Design Step Kernels
 // ===========================================================================
 
 export function diffusionWeights(passes, w) {
@@ -2539,29 +2571,13 @@ fn inPad(ex: u32, ey: u32, ez: u32) -> bool {
 }
 `;
 
-export function stampPadShader(designStruct) {
-  return /* wgsl */`
-${designStruct}
-@group(0) @binding(0) var<uniform> P: U;
-@group(0) @binding(1) var<storage, read_write> PHI: array<f32>;
-${PAD_UNIFORM}
-@compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {
-  let i = g.x + g.y * nw.x * 256u;
-  if (i >= P.n || PAD.en == 0u) { return; }
-  let sxy = P.nex * P.ney;
-  let ex = i % P.nex; let ey = (i / P.nex) % P.ney; let ez = i / sxy;
-  if (inPad(ex, ey, ez)) { PHI[i] = 1.0; }
-}`;
-}
-
 // Moving the prescribed load pad: the pad is a constraint laid over the design, not part of it. 'restore' writes
 // back the design values that were under the previous pad box; 'save' stores the values under the new box and then
 // sets the box to solid. Box-local index j = x + sx * (y + sy * z).
-export function padMoveShader(designStruct, mode) {
+export function padMoveShader(mode) {
   const restore = mode === 'restore';
   return /* wgsl */`
-${designStruct}
+${DESIGN_STRUCT}
 struct PMU { ox0: u32, ox1: u32, oy0: u32, oy1: u32, oz0: u32, oz1: u32, oen: u32, op: u32,
              nx0: u32, nx1: u32, ny0: u32, ny1: u32, nz0: u32, nz1: u32, nen: u32, np: u32 };
 @group(0) @binding(0) var<uniform> P: U;
@@ -2583,37 +2599,34 @@ fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: ve
 }`;
 }
 
-// D1. Fused sds_grad + optional active-set mask P_F + exact wide 1D X-blur + optional dobj
-export function gradBlurXShader(designStruct, helpers, {
-  passes = 5, w = 0.24, sdsMask = false, doObj = false, bz = 16,
-  f16AE = false, aeScale = 32768.0, f16Out = false, gScale = 1.0, prw = false, usePad = false,
+// D1. Fused phase-field gradient + exact wide 1D X-blur + optional design objective reduction
+export function gradBlurXShader({
+  passes = 5, w = 0.24, doObj = false, bz = 16,
+  f16AE = false, aeScale = 32768.0, f16Out = false, gScale = 1.0, usePad = false,
 } = {}) {
-  const useMask = !prw && sdsMask;
   const R = passes;
   const shSize = 256 + 2 * R;
   const gScStr = gScale.toPrecision(9);
   return /* wgsl */`
-${designStruct}
+${DESIGN_STRUCT}
 @group(0) @binding(0) var<uniform> P: U;
 @group(0) @binding(1) var<storage, read> PHI: array<f32>;
 @group(0) @binding(2) var<storage, read> AE: array<${f16AE ? 'u32' : 'f32'}>;
 @group(0) @binding(3) var<storage, read_write> OUT: array<${f16Out ? 'u32' : 'f32'}>;
-${useMask ? '@group(0) @binding(4) var<storage, read_write> FREE: array<u32>;' : ''}
 ${doObj ? '@group(0) @binding(5) var<storage, read_write> PART: array<vec4f>;' : ''}
 ${usePad ? PAD_UNIFORM : ''}
-${helpers}
+${DESIGN_HELPERS}
 ${F16_HELPERS}
 ${aeLoadFnCode(f16AE, aeScale)}
 ${blurTapConsts(passes, w)}
 ${REFLECT_FN}
 
 var<workgroup> shG: array<f32, ${shSize}>;
-${useMask ? 'var<workgroup> shFree: array<u32, 256>;' : ''}
 ${doObj ? `
 var<workgroup> shR0: array<f32, 256>;
 var<workgroup> shR1: array<f32, 256>;
 var<workgroup> shR2: array<f32, 256>;
-${prw ? 'var<workgroup> shR3: array<f32, 256>;' : ''}
+var<workgroup> shR3: array<f32, 256>;
 ` : ''}
 
 fn gradAt(ex: u32, ey: u32, ez: u32, sxy: u32) -> f32 {
@@ -2628,8 +2641,7 @@ fn gradAt(ex: u32, ey: u32, ez: u32, sxy: u32) -> f32 {
   if (ez > 0u) { lap += ce - PHI[i - sxy]; }
   if (ez + 1u < P.nez) { lap += ce - PHI[i + sxy]; }
   let e = Ei(ce); let de = dEi(ce);
-  let g = -loadAE(ex, ey, ez, sxy) * de / (e * e) + ${prw ? '2.0 * P.nun * ce' : 'P.nun'} + P.gamn * (P.eps * lap + dpsi(ce) / P.eps);
-  ${useMask ? 'let isAct = (ce <= 0.0 && g > 0.0) || (ce >= 1.0 && g < 0.0); return select(g, 0.0, isAct);' : 'return g;'}
+  return -loadAE(ex, ey, ez, sxy) * de / (e * e) + 2.0 * P.nun * ce + P.gamn * (P.eps * lap + dpsi(ce) / P.eps);
 }
 
 @compute @workgroup_size(256, 1, 1)
@@ -2642,13 +2654,11 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
   let bz0 = wid.z * ${bz}u;
   let bz1 = min(bz0 + ${bz}u, P.nez);
   let sxy = P.nex * P.ney;
-  ${useMask ? 'let freeStride = (P.nex + 31u) >> 5u; let nWords = (tileW + 31u) >> 5u;' : ''}
-  ${doObj ? (prw ? 'var accVol = 0.0; var accPer = 0.0; var accChi = 0.0; var accPhi = 0.0;' : 'var accVol = 0.0; var accPer = 0.0; var accPhi = 0.0;') : ''}
+  ${doObj ? 'var accVol = 0.0; var accPer = 0.0; var accChi = 0.0; var accPhi = 0.0;' : ''}
   ${f16Out ? 'var outEven = 0.0;' : ''}
 
   for (var ez = bz0; ez < bz1; ez++) {
     let rowBase = ez * sxy + ey * P.nex;
-    ${useMask ? 'shFree[lx] = 0u;' : ''}
     if (lx < tileW) {
       let ex = bx + lx;
       let i = rowBase + ex;
@@ -2662,23 +2672,15 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
       if (ez > 0u) { lap += ce - PHI[i - sxy]; }
       if (ez + 1u < P.nez) { let d = ce - PHI[i + sxy]; lap += d; ${doObj ? 'edge += d * d;' : ''} }
       let e = Ei(ce); let de = dEi(ce);
-      let gRaw = -loadAE(ex, ey, ez, sxy) * de / (e * e) + ${prw ? '2.0 * P.nun * ce' : 'P.nun'} + P.gamn * (P.eps * lap + dpsi(ce) / P.eps);
-      ${useMask ? `
-      let isFree = !((ce <= 0.0 && gRaw > 0.0) || (ce >= 1.0 && gRaw < 0.0))${usePad ? ' && !inPad(ex, ey, ez)' : ''};
-      shFree[lx] = select(0u, 1u, isFree);
-      shG[lx + ${R}u] = select(0.0, gRaw, isFree);
-      ` : usePad ? `shG[lx + ${R}u] = select(gRaw, 0.0, inPad(ex, ey, ez));` : `shG[lx + ${R}u] = gRaw;`}
-      ${doObj ? (prw ? `
+      let gRaw = -loadAE(ex, ey, ez, sxy) * de / (e * e) + 2.0 * P.nun * ce + P.gamn * (P.eps * lap + dpsi(ce) / P.eps);
+      ${usePad ? `shG[lx + ${R}u] = select(gRaw, 0.0, inPad(ex, ey, ez));` : `shG[lx + ${R}u] = gRaw;`}
+      ${doObj ? `
       let ce2 = ce * ce;
       accVol += P.nun * ce2;
       accPer += P.gamn * (0.5 * P.eps * edge + psi(ce) / P.eps);
       accChi += ce2;
       accPhi += ce;
-      ` : `
-      accVol += P.nun * ce;
-      accPer += P.gamn * (0.5 * P.eps * edge + psi(ce) / P.eps);
-      accPhi += ce;
-      `) : ''}
+      ` : ''}
     }
     if (lx < ${2 * R}u) {
       let t = select(lx, tileW + lx, lx >= ${R}u);
@@ -2698,42 +2700,33 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
       }
       ` : 'OUT[rowBase + bx + lx] = blurred;'}
     }
-    ${useMask ? `
-    if (lx < nWords) {
-      var word = 0u;
-      let b0 = lx * 32u;
-      for (var b = 0u; b < 32u; b++) { word |= (shFree[b0 + b] << b); }
-      FREE[(ez * P.ney + ey) * freeStride + (bx >> 5u) + lx] = word;
-    }
-    ` : ''}
     workgroupBarrier();
   }
 
   ${doObj ? `
-  shR0[lx] = accVol; shR1[lx] = accPer; shR2[lx] = ${prw ? 'accChi' : 'accPhi'};
-  ${prw ? 'shR3[lx] = accPhi;' : ''}
+  shR0[lx] = accVol; shR1[lx] = accPer; shR2[lx] = accChi; shR3[lx] = accPhi;
   workgroupBarrier();
   for (var s = 128u; s > 0u; s >>= 1u) {
     if (lx < s) {
       shR0[lx] += shR0[lx + s];
       shR1[lx] += shR1[lx + s];
       shR2[lx] += shR2[lx + s];
-      ${prw ? 'shR3[lx] += shR3[lx + s];' : ''}
+      shR3[lx] += shR3[lx + s];
     }
     workgroupBarrier();
   }
   if (lx == 0u) {
     let wgIdx = (wid.z * nwg.y + wid.y) * nwg.x + wid.x;
-    PART[wgIdx] = vec4f(shR0[0], shR1[0], shR2[0], ${prw ? 'shR3[0]' : '0.0'});
+    PART[wgIdx] = vec4f(shR0[0], shR1[0], shR2[0], shR3[0]);
   }
   ` : ''}
 }`;
 }
 
 // D2. Exact separable (2p+1)-tap 1D blur along axis 0 (X), 1 (Y), or 2 (Z).
-export function blur1dWideShader(axis, designStruct, helpers, {
-  passes = 5, w = 0.24, fuseScale = false, sdsUseHc = false, applyFreeMask = false,
-  f16XY = false, f16AE = false, aeScale = 32768.0, gInvScale = 1.0, dScale = 1.0, prw = false, usePad = false,
+export function blur1dWideShader(axis, {
+  passes = 5, w = 0.24, fuseScale = false,
+  f16XY = false, gInvScale = 1.0, dScale = 1.0, usePad = false,
 } = {}) {
   const R = passes;
   const tapConsts = blurTapConsts(passes, w);
@@ -2742,7 +2735,7 @@ export function blur1dWideShader(axis, designStruct, helpers, {
     const shSize = 256 + 2 * R;
     if (!f16XY) {
       return /* wgsl */`
-${designStruct}
+${DESIGN_STRUCT}
 @group(0) @binding(0) var<uniform> P: U;
 @group(0) @binding(1) var<storage, read> X: array<f32>;
 @group(0) @binding(2) var<storage, read_write> Y: array<f32>;
@@ -2773,7 +2766,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
 }`;
     }
     return /* wgsl */`
-${designStruct}
+${DESIGN_STRUCT}
 @group(0) @binding(0) var<uniform> P: U;
 @group(0) @binding(1) var<storage, read> X: array<u32>;
 @group(0) @binding(2) var<storage, read_write> Y: array<u32>;
@@ -2811,7 +2804,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
   if (axis === 1) {
     if (!f16XY) {
       return /* wgsl */`
-${designStruct}
+${DESIGN_STRUCT}
 @group(0) @binding(0) var<uniform> P: U;
 @group(0) @binding(1) var<storage, read> X: array<f32>;
 @group(0) @binding(2) var<storage, read_write> Y: array<f32>;
@@ -2848,7 +2841,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
 }`;
     }
     return /* wgsl */`
-${designStruct}
+${DESIGN_STRUCT}
 @group(0) @binding(0) var<uniform> P: U;
 @group(0) @binding(1) var<storage, read> X: array<u32>;
 @group(0) @binding(2) var<storage, read_write> Y: array<u32>;
@@ -2890,16 +2883,12 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
   const gInvStr = gInvScale.toPrecision(9);
   const dScStr = dScale.toPrecision(9);
   return /* wgsl */`
-${designStruct}
+${DESIGN_STRUCT}
 @group(0) @binding(0) var<uniform> P: U;
 @group(0) @binding(1) var<storage, read> X: array<${f16XY ? 'u32' : 'f32'}>;
 @group(0) @binding(2) var<storage, read_write> Y: array<${f16XY ? 'u32' : 'f32'}>;
 ${fuseScale ? '@group(0) @binding(3) var<storage, read> PHI: array<f32>;' : ''}
-${fuseScale && sdsUseHc ? `@group(0) @binding(4) var<storage, read> AE: array<${f16AE ? 'u32' : 'f32'}>;` : ''}
-${applyFreeMask ? '@group(0) @binding(3) var<storage, read> FREE: array<u32>;' : ''}
 ${usePad && !fuseScale ? PAD_UNIFORM : ''}
-${fuseScale && sdsUseHc ? helpers : ''}
-${fuseScale && sdsUseHc ? aeLoadFnCode(f16AE, aeScale) : ''}
 ${F16_HELPERS}
 ${tapConsts}
 ${REFLECT_FN}
@@ -2911,12 +2900,7 @@ fn applyScale(vScaled: f32, ex: u32, ey: u32, ez: u32, sxy: u32) -> f32 {
   let idx = ez * sxy + ey * P.nex + ex;
   let ce = PHI[idx];
   let dw = max(2.0 - 12.0 * ce * (1.0 - ce), 0.35);
-  var h = ${prw ? '2.0 * P.nun + ' : ''}P.gamn * dw / P.eps + abs(v) / max(P.mv, 1e-4) + 1e-30;
-  ${sdsUseHc ? `
-  let e = Ei(ce); let de = dEi(ce); let d2e = d2Ei(ce);
-  let fc = loadAE(ex, ey, ez, sxy) * (2.0 * de * de / (e * e * e) - d2e / (e * e));
-  h += max(fc, 0.0);
-  ` : ''}
+  let h = 2.0 * P.nun + P.gamn * dw / P.eps + abs(v) / max(P.mv, 1e-4) + 1e-30;
   return -v / h;
 }
 ` : ''}
@@ -2932,7 +2916,6 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
   let validX = ex < P.nex;
   let sxy = P.nex * P.ney;
   let xyOff = ey * P.nex + ex;
-  ${applyFreeMask ? 'let freeStride = (P.nex + 31u) >> 5u; let wordX = ex >> 5u; let bitX = ex & 31u;' : ''}
   ${f16XY ? `
   let halfD = tileD >> 1u;
   let zp0 = bz >> 1u;
@@ -2965,10 +2948,6 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
       v0 = applyScale(v0, ex, ey, ez0, sxy);
       v1 = applyScale(v1, ex, ey, ez1, sxy);
       Y[(zp0 + tp) * sxy + xyOff] = pack2f16(v0, v1, ${dScStr});
-      ` : applyFreeMask ? `
-      let f0 = (((FREE[(ez0 * P.ney + ey) * freeStride + wordX] >> bitX) & 1u) != 0u)${usePad ? ' && !inPad(ex, ey, ez0)' : ''};
-      let f1 = (((FREE[(ez1 * P.ney + ey) * freeStride + wordX] >> bitX) & 1u) != 0u)${usePad ? ' && !inPad(ex, ey, ez1)' : ''};
-      Y[(zp0 + tp) * sxy + xyOff] = pack2f16(select(0.0, v0, f0), select(0.0, v1, f1), 1.0);
       ` : usePad ? `
       let f0 = !inPad(ex, ey, ez0);
       let f1 = !inPad(ex, ey, ez1);
@@ -2995,10 +2974,6 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
       let idx = ez * sxy + xyOff;
       ${fuseScale ? `
       Y[idx] = applyScale(v, ex, ey, ez, sxy);
-      ` : applyFreeMask ? `
-      let wFree = FREE[(ez * P.ney + ey) * freeStride + wordX];
-      let isFree = (((wFree >> bitX) & 1u) != 0u)${usePad ? ' && !inPad(ex, ey, ez)' : ''};
-      Y[idx] = select(0.0, v, isFree);
       ` : usePad ? `
       Y[idx] = select(v, 0.0, inPad(ex, ey, ez));
       ` : 'Y[idx] = v;'}
@@ -3008,20 +2983,20 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
 }`;
 }
 
-// D3. No-CAND On-the-Fly Factored-Delta mmEval (lean: skips AE when d==0, zero extra regs!)
-export function mmEvalDeltaShader(designStruct, helpers, {
-  bz = 16, f16AE = false, aeScale = 32768.0, f16D = false, dInvScale = 1.0, prw = false,
+// D3. On-the-fly factored-delta MM line-search evaluation (skips AE when d == 0)
+export function mmEvalDeltaShader({
+  bz = 16, f16AE = false, aeScale = 32768.0, f16D = false, dInvScale = 1.0,
 } = {}) {
   const dInvStr = dInvScale.toPrecision(9);
   return /* wgsl */`
-${designStruct}
+${DESIGN_STRUCT}
 @group(0) @binding(0) var<uniform> P: U;
 @group(0) @binding(1) var<storage, read> PHI: array<f32>;
 @group(0) @binding(2) var<storage, read> AE: array<${f16AE ? 'u32' : 'f32'}>;
 @group(0) @binding(3) var<storage, read> D: array<${f16D ? 'u32' : 'f32'}>;
 @group(0) @binding(4) var<storage, read> S: array<f32>;
 @group(0) @binding(5) var<storage, read_write> PART: array<vec4f>;
-${helpers}
+${DESIGN_HELPERS}
 ${aeLoadFnCode(f16AE, aeScale)}
 
 var<workgroup> shP: array<f32, 578>;
@@ -3036,9 +3011,7 @@ fn loadD(tx: u32, ty: u32, ez: u32, sxy: u32) -> f32 {
 }
 
 fn cand4(p: f32, d: f32, s: vec4f) -> vec4f {
-  ${prw
-    ? 'return vec4f(p) + clamp(s * d, vec4f(-P.mv), vec4f(P.mv));'
-    : 'return clamp(vec4f(p) + clamp(s * d, vec4f(-P.mv), vec4f(P.mv)), vec4f(0.0), vec4f(1.0));'}
+  return vec4f(p) + clamp(s * d, vec4f(-P.mv), vec4f(P.mv));
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -3098,7 +3071,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
         let up = p * (1.0 - p);
         let uc = cv * (vec4f(1.0) - cv);
         let dPsi = (dc * (vec4f(1.0) - cv - vec4f(p))) * (uc + vec4f(up));
-        acc += dComp + ${prw ? 'P.nun * dc * (cv + vec4f(p))' : 'P.nun * dc'} + gWell * dPsi;
+        acc += dComp + P.nun * dc * (cv + vec4f(p)) + gWell * dPsi;
       }
       var dEdge = vec4f(0.0);
       if (ex + 1u < P.nex) {
@@ -3144,9 +3117,9 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
 }`;
 }
 
-export function mmSelectFinalShader(designStruct) {
+export function mmSelectFinalShader() {
   return /* wgsl */`
-${designStruct}
+${DESIGN_STRUCT}
 @group(0) @binding(0) var<uniform> P: U;
 @group(0) @binding(1) var<storage, read> PART: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> S: array<f32>;
@@ -3185,19 +3158,15 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     S[b + 6u] = step;
     if (ok && k == 0) { S[126u] = min(sc * 2.0, P.smax); }
     if (ok && (k == 3 || k < 0)) { S[126u] = max(sc * 0.5, 1e-3); }
-    if (ok) {
-      if (k >= 0) { S[${SL_FAST.SDS_REJ}u] = 0.0; S[${SL_FAST.SDS_CD}u] = -1.0; }
-      else { S[${SL_FAST.SDS_REJ}u] = S[${SL_FAST.SDS_REJ}u] + 1.0; }
-    }
   }
 }`;
 }
 
-// D4. Fused select + relax + E0 = Ei(phi) + optional fused poolE(L0 -> L1)!
-export function selectRelaxInterpShader(designStruct, helpers, {
+// D4. Fused select + local relaxation + E0 = Ei(phi) + optional fused poolE(L0 -> L1)
+export function selectRelaxInterpShader({
   mode = 'jacobi', useStep = true, writeE = true, fusePoolE1 = false, bz = 16,
   f16AE = false, aeScale = 32768.0, f16D = false, dInvScale = 1.0,
-  f16E = false, eScale0 = 16384.0, eScale1 = 8192.0, prw = false, usePad = false,
+  f16E = false, eScale0 = 2048.0, eScale1 = 1024.0, usePad = false,
 } = {}) {
   const isJacobi = mode === 'jacobi';
   const isRB1 = mode === 'rb1';
@@ -3207,7 +3176,7 @@ export function selectRelaxInterpShader(designStruct, helpers, {
   const eSc0Str = eScale0.toPrecision(9);
   const eSc1Str = eScale1.toPrecision(9);
   return /* wgsl */`
-${designStruct}
+${DESIGN_STRUCT}
 @group(0) @binding(0) var<uniform> P: U;
 @group(0) @binding(1) var<storage, ${isJacobi ? 'read' : 'read_write'}> PHI: array<f32>;
 @group(0) @binding(2) var<storage, read> AE: array<${f16AE ? 'u32' : 'f32'}>;
@@ -3217,7 +3186,7 @@ ${isJacobi ? '@group(0) @binding(5) var<storage, read_write> PHIOUT: array<f32>;
 ${writeE ? `@group(0) @binding(6) var<storage, read_write> E: array<${f16E ? 'u32' : 'f32'}>;` : ''}
 ${doPool1 ? `@group(0) @binding(7) var<storage, read_write> E1: array<${f16E ? 'u32' : 'f32'}>;` : ''}
 ${usePad ? PAD_UNIFORM : ''}
-${helpers}
+${DESIGN_HELPERS}
 ${F16_HELPERS}
 ${aeLoadFnCode(f16AE, aeScale)}
 
@@ -3241,7 +3210,7 @@ fn loadCell(gx: i32, gy: i32, gz: i32, bx: i32, by: i32, bz0: i32, bz1: i32, sxy
     let dp = unpack2x16float(D[(u32(gz) >> 1u) * sxy + u32(gy) * P.nex + u32(gx)]);
     let dv = select(dp.x, dp.y, (u32(gz) & 1u) != 0u) * ${dInvStr};
     ` : 'let dv = D[idx];'}
-    return ${prw ? 'p + clamp(step * dv, -P.mv, P.mv)' : 'clamp(p + clamp(step * dv, -P.mv, P.mv), 0.0, 1.0)'};
+    return p + clamp(step * dv, -P.mv, P.mv);
   }
   ` : ''}
   return p;
@@ -3300,7 +3269,6 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
         if (ez + 1 < i32(P.nez)) { lap += ce - sh[nxtOff + c]; nb += 1.0; }
         let a = loadAE(u32(ex), u32(ey), u32(ez), sxy);
         let e = Ei(ce); let de = dEi(ce); let d2e = d2Ei(ce);
-        ${prw ? `
         let gr = -a * de / (e * e) + 2.0 * P.nun * ce + gWell * dpsi(ce) + gq * lap;
         let fc = a * (2.0 * de * de / (e * e * e) - d2e / (e * e));
         let dw = max(2.0 - 12.0 * ce * (1.0 - ce), 2.0);
@@ -3317,21 +3285,6 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
           if (v < bv) { bv = v; best = d; }
           s *= 0.5;
         }
-        ` : `
-        let gr = -a * de / (e * e) + P.nun + gWell * dpsi(ce) + gq * lap;
-        let fc = a * (2.0 * de * de / (e * e * e) - d2e / (e * e));
-        let h = max(fc, 0.0) + 2.0 * gWell + 2.0 * gq * nb + 1e-30;
-        let st = clamp(-gr / h, -P.mv, P.mv);
-        let f0 = a / e + gWell * psi(ce);
-        var best = 0.0; var bv = 0.0;
-        var s = st;
-        for (var k = 0; k < 4; k++) {
-          let x = clamp(ce + s, 0.0, 1.0); let d = x - ce;
-          let v = a / Ei(x) + gWell * psi(x) - f0 + (P.nun + gq * lap) * d + gq * nb * d * d;
-          if (v < bv) { bv = v; best = d; }
-          s *= 0.5;
-        }
-        `}
         xNew = ce + best;
       }
       PHIOUT[eIdx] = xNew;
@@ -3356,7 +3309,6 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
         if (ez + 1 < i32(P.nez)) { lap += ce - sh[nxtOff + c]; nb += 1.0; }
         let a = loadAE(u32(ex), u32(ey), u32(ez), sxy);
         let e = Ei(ce); let de = dEi(ce); let d2e = d2Ei(ce);
-        ${prw ? `
         let gr = -a * de / (e * e) + 2.0 * P.nun * ce + gWell * dpsi(ce) + gq * lap;
         let fc = a * (2.0 * de * de / (e * e * e) - d2e / (e * e));
         let dw = max(2.0 - 12.0 * ce * (1.0 - ce), 2.0);
@@ -3373,21 +3325,6 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
           if (v < bv) { bv = v; best = d; }
           s *= 0.5;
         }
-        ` : `
-        let gr = -a * de / (e * e) + P.nun + gWell * dpsi(ce) + gq * lap;
-        let fc = a * (2.0 * de * de / (e * e * e) - d2e / (e * e));
-        let h = max(fc, 0.0) + 2.0 * gWell + gq * nb + 1e-30;
-        let st = clamp(-gr / h, -P.mv, P.mv);
-        let f0 = a / e + gWell * psi(ce);
-        var best = 0.0; var bv = 0.0;
-        var s = st;
-        for (var k = 0; k < 4; k++) {
-          let x = clamp(ce + s, 0.0, 1.0); let d = x - ce;
-          let v = a / Ei(x) + gWell * psi(x) - f0 + (P.nun + gq * lap) * d + 0.5 * gq * nb * d * d;
-          if (v < bv) { bv = v; best = d; }
-          s *= 0.5;
-        }
-        `}
         xCur = ce + best;
         PHI[eIdx] = xCur;
         ${writeE && !f16E ? 'E[eIdx] = Ei(xCur);' : ''}
@@ -3428,13 +3365,13 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
 }
 
 // D5. Fast 2.5D Tiled Design Objective Reduction
-export function dobjFastShader(designStruct, helpers, { bz = 16, prw = false } = {}) {
+export function dobjFastShader({ bz = 16 } = {}) {
   return /* wgsl */`
-${designStruct}
+${DESIGN_STRUCT}
 @group(0) @binding(0) var<uniform> P: U;
 @group(0) @binding(1) var<storage, read> PHI: array<f32>;
 @group(0) @binding(2) var<storage, read_write> PART: array<vec4f>;
-${helpers}
+${DESIGN_HELPERS}
 
 var<workgroup> shP: array<f32, 578>;
 var<workgroup> shRed: array<vec4f, 256>;
@@ -3473,9 +3410,8 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
       if (ex + 1u < P.nex) { let d = ce - shP[c + 1u]; edge += d * d; }
       if (ey + 1u < P.ney) { let d = ce - shP[c + 17u]; edge += d * d; }
       if (ezN < P.nez) { let d = ce - shP[nxtOff + ly * 17u + lx]; edge += d * d; }
-      ${prw
-        ? 'let ce2 = ce * ce; acc += vec4f(P.nun * ce2, P.gamn * (0.5 * P.eps * edge + psi(ce) / P.eps), ce2, ce);'
-        : 'acc += vec4f(P.nun * ce, P.gamn * (0.5 * P.eps * edge + psi(ce) / P.eps), ce, 0.0);'}
+      let ce2 = ce * ce;
+      acc += vec4f(P.nun * ce2, P.gamn * (0.5 * P.eps * edge + psi(ce) / P.eps), ce2, ce);
     }
     workgroupBarrier();
     curSlot = nxtSlot;
@@ -3590,8 +3526,7 @@ export function designControlShader() {
   return /* wgsl */`
 struct CtrlU {
   nSlots: u32, gslot: u32, ffslot: u32, gmax: f32,
-  mmInner: u32, mmBase: u32, sdsSkipAfter: u32, sdsRetryEvery: u32,
-  gateSkip: u32, fuseDobj: u32, p0: u32, p1: u32,
+  mmInner: u32, mmBase: u32, gateSkip: u32, fuseDobj: u32,
 };
 @group(0) @binding(0) var<uniform> P: CtrlU;
 @group(0) @binding(1) var<storage, read_write> S: array<f32>;
@@ -3606,43 +3541,24 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     let ok = S[P.gslot] <= P.gmax * S[P.ffslot];
     let dirty = S[${SL_FAST.DOBJ_DIRTY}u] > 0.5;
     let runDes = ok || (P.gateSkip == 0u);
-    let runHier = ok || (P.gateSkip == 0u);
-    var runSds = runDes;
-    if (ok && P.sdsSkipAfter > 0u && S[${SL_FAST.SDS_REJ}u] >= f32(P.sdsSkipAfter)) {
-      let cd = S[${SL_FAST.SDS_CD}u];
-      if (cd < -0.5) {
-        runSds = false;
-        S[${SL_FAST.SDS_CD}u] = f32(P.sdsRetryEvery) - 1.0;
-      } else if (cd > 0.5) {
-        runSds = false;
-        S[${SL_FAST.SDS_CD}u] = cd - 1.0;
-      } else {
-        runSds = true;
-        S[${SL_FAST.SDS_CD}u] = -1.0;
-      }
-    }
     var runDobj = false;
     if (P.fuseDobj != 0u) {
       if (ok) {
-        runDobj = !runSds;
         S[${SL_FAST.DOBJ_DIRTY}u] = 1.0;
       } else {
-        runDobj = dirty && !runSds;
+        runDobj = dirty && !runDes;
         S[${SL_FAST.DOBJ_DIRTY}u] = 0.0;
       }
     }
-    S[${SL_FAST.SDS_RAN}u] = select(0.0, 1.0, ok && runSds);
-    if (!ok || !runSds) {
+    if (!ok) {
       for (var t = 0u; t < P.mmInner; t++) {
         S[P.mmBase + 8u * t + 5u] = -1.0;
         S[P.mmBase + 8u * t + 6u] = 0.0;
       }
     }
     var m = 0u;
-    if (runSds)  { m |= (1u << ${IND_GROUP.SDS}u); }
     if (runDes)  { m |= (1u << ${IND_GROUP.DESIGN}u); }
     if (runDobj) { m |= (1u << ${IND_GROUP.DOBJ}u); }
-    if (runHier) { m |= (1u << ${IND_GROUP.HIER}u); }
     wMask = m;
   }
   workgroupBarrier();

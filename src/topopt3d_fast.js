@@ -1,12 +1,11 @@
-// Fast 3D phase-field topology optimization solver (Phases 1, 3, 4).
-//   Phase 1: f32 Hadamard + Chebyshev MG + Rediscretized coarse + fused 1-step PCG.
-//   Phase 3: wide 11-tap separable blur, masked SDS, no-CAND factored-delta mmEval,
-//            fused select+relax+interp, GPU indirect gate-skip & dobj fusion.
-//   Phase 4: Z-paired f16 storage via pack2x16float/unpack2x16float with exact power-of-2 dynamic scaling,
-//            on-the-fly pre-smooth fusion (fuseJac0 / zero zTmp), fused cgXpbyDot+energyDot (fuseCgEnergy),
-//            fused selectRelaxInterp+poolE(L0->L1) (fusePoolE), and Z-tile tuning.
-import * as W2 from './wgsl.js';
-import * as W3 from './wgsl3d.js';
+// Fast 3D Penzler-Rumpf-Wirth phase-field topology optimization solver on WebGPU.
+// Material model: quadratic volume cost (nun * phi^2), one-sided quadratic stiffness
+// (emin + (e0 - emin) * max(phi, 0)^2), Modica-Mortola perimeter, unconstrained phi,
+// and an optional prescribed solid load pad with save/restore on move.
+// Solver: f32 Hadamard Q1 elasticity + Chebyshev geometric multigrid with rediscretized coarse
+// pooling + 1-step PCG (with optional adaptive 2nd step), wide separable SDS blur, factored-delta
+// MM line search, fused select+relax+interp(+poolE), indirect gate-skip & dobj fusion, and
+// Z-paired f16 storage with power-of-2 dynamic scaling.
 import * as WF from './wgsl3d_fast.js';
 import { TopOpt3D, computeK0_3d, requestDevice3D, SL } from './topopt3d.js';
 export { SL, computeK0_3d, requestDevice3D };
@@ -53,49 +52,39 @@ function elementBlockLmax(K0) {
 
 export class TopOpt3DFast extends TopOpt3D {
   constructor(device, nelx, nely, nelz, opts = {}) {
-    const model = opts.model ?? 'simp';
-    if (model !== 'simp' && model !== 'prw') throw new Error(`unknown model: ${model}`);
-    const isPrw = model === 'prw';
-    const designFast = opts.designFast ?? true;
-    // Phase-4 master preset (default true; set f16Fast: false to reproduce Phase-3; designFast: false, f16Fast: false for Phase-1)
+    // Master preset for Z-paired f16 storage and kernel fusions (set f16Fast: false for all-f32)
     const f16Fast = opts.f16Fast ?? true;
     super(device, nelx, nely, nelz, {
-      model,            // 'simp' (default: phi^3 stiffness, linear volume, [0,1] box + sdsMask) | 'prw' (Penzler-Rumpf-Wirth: phi^2 stiffness, quadratic volume, unconstrained)
-      prwFloor0: false, // optional one-sided max(phi, 0)^2 stiffness variant for 'prw' (default false = full square phi^2 over R)
+      volPenalty: 36,   // quadratic volume penalty weight (nun * phi^2)
+      eps: 0.95,        // Modica-Mortola interface parameter in cells (~2.8-cell interface)
       loadPad: 0,       // optional prescribed solid (phi = 1) pad thickness in cells at the load patch (0 = free phase)
       maxCoarse: 200,   // 4x2x2 coarsest level = 135 DOFs
       rebuildEvery: 1,  // rediscretized E pooling + 135-DOF Cholesky is < 0.5 ms -> rebuild every update
       chebDeg0: 1,      // 1-sweep block-Jacobi on L0
       chebDegC: 2,      // 2-sweep 4th-kind Chebyshev on coarse levels l >= 1
       cgCarry: true,    // exact CG conjugacy across closed-gate updates (zero extra V-cycles, resets when phi moves)
-      // Phase-3 fast design options
-      designFast,
-      mmInner: designFast ? 1 : 2,
-      sdsMask: isPrw ? false : designFast,
-      sdsUseHc: false,
+      // Fast design options
+      mmInner: 1,
       relaxMode: 'jacobi',
-      gateSkip: designFast,
-      fuseDobj: designFast,
-      sdsSkipAfter: 0,
-      sdsRetryEvery: 20,
-      adaptiveState: 1,
-      // Phase-4 fusions & Z-paired f16 storage options (each independently toggleable for ablation)
+      gateSkip: true,
+      fuseDobj: true,
+      adaptiveState: 2, // add a 2nd state step when the energy gate is closed (speeds load-move tracking)
+      // Fusions & Z-paired f16 storage options (each independently toggleable for ablation)
       f16Fast,
       fuseJac0: f16Fast ? 'resid' : false, // false | 'resid' (fuse L0 jac0 into resid) | 'onfly' (zero-zTmp) | 'hybrid' (resid L0 + onfly coarse)
       fuseCgEnergy: f16Fast,               // fuse cgXpbyDot + energyDot with ping-pong pBufs
-      fusePoolE: f16Fast && designFast,    // fuse poolE(L0->L1) into selectRelaxInterp
+      fusePoolE: f16Fast,                  // fuse poolE(L0->L1) into selectRelaxInterp
       packMG: f16Fast,                     // Z-paired scaled f16 for coarse MG b_l, xA_l, xB_l (1 <= l < L)
       packL0Z: f16Fast,                    // Z-paired scaled f16 for L0 z (and zTmp if allocated)
       packL0R: false,                      // Z-paired scaled f16 for L0 r (default false: keep exact f32 residual & CG gate)
       packP: f16Fast,                      // Z-paired scaled f16 for CG search direction p
       packE: f16Fast,                      // Z-paired scaled f16 for E (0 <= l < L)
-      packDesign: f16Fast && designFast,   // Z-paired scaled f16 for blur temps dX, dY
-      packAE: f16Fast && designFast,       // Z-paired scaled sqrt(AE) in f16
+      packDesign: f16Fast,                 // Z-paired scaled f16 for blur temps dX, dY
+      packAE: f16Fast,                     // Z-paired scaled sqrt(AE) in f16
       bz0: null,                           // optional override for L0 Z-tile depth (default 16)
       bzC0: null,                          // optional override for L0 restrict coarse Z-tile depth (default 8)
       ...opts,
     });
-    if (this.o.model === 'prw') this.o.sdsMask = false;
     this.lmaxElem = elementBlockLmax(this.K0host);
     const lm = this.lmaxElem;
     this.w1 = this.o.chebW0 ?? (0.56 * (3.160256 / lm));
@@ -110,36 +99,37 @@ export class TopOpt3DFast extends TopOpt3D {
     this.postW2 = [this.preW2[1], this.preW2[0]];
   }
 
-  get isPrw() { return this.o.model === 'prw'; }
+  get helpers() { return WF.DESIGN_HELPERS; }
   get useLoadPad() { return !!(this.o.loadPad > 0); }
-  get modelTag() {
-    if (this.isPrw) return this.o.prwFloor0 ? 'prw_fl0' : 'prw';
-    return `pen${this.o.pen === 3 ? 3 : 0}`;
-  }
   get usesDynScales() {
     const o = this.o;
     return !!(o.packMG || o.packL0Z || o.packL0R || o.packP);
   }
-  get usePackDesign() { return !!(this.o.packDesign && this.o.designFast); }
-  get usePackAE() { return !!(this.o.packAE && this.o.designFast); }
   get gScale() {
     const o = this.o;
     const nun = o.volPenalty / this.N;
     const gamn = o.gamma / (SIGMA * this.nely * this.nely);
-    const ref = this.isPrw ? Math.max(2.0 * nun, gamn, 1e-20) : Math.max(nun, gamn, 1e-20);
+    const ref = Math.max(2.0 * nun, gamn, 1e-20);
     return WF.pow2Floor(16.0 / ref);
   }
   get dScale() {
     return WF.pow2Floor(256.0 / Math.max(this.o.sdsTau, 1e-6));
   }
+  dpWords(sbase = 0) {
+    const o = this.o, s = o.mmSteps;
+    return [['u', this.nelx], ['u', this.nely], ['u', this.nelz], ['u', this.N],
+      ['f', o.emin], ['f', o.e0], ['f', o.volPenalty / this.N], ['f', o.gamma / (SIGMA * this.nely * this.nely)],
+      ['f', o.eps], ['f', o.mmMove], ['u', sbase], ['f', s[0]],
+      ['f', s[1]], ['f', s[2]], ['f', s[3]], ...this.gateWords(), ['u', 0]];
+  }
   setParams(p) {
     super.setParams(p);
-    if (this.o.model === 'prw') this.o.sdsMask = false;
     if ('loadPad' in p) this.updateLoadPad();
   }
+  // volFrac is mean(phi^2) (quadratic volume cost); phiMean is mean(phi)
   objFromS(S, base = SL.STATS) {
     const st = super.objFromS(S, base);
-    if (this.isPrw) st.phiMean = S[base + 6] / this.N;
+    st.phiMean = S[base + 6] / this.N;
     return st;
   }
 
@@ -211,8 +201,7 @@ export class TopOpt3DFast extends TopOpt3D {
       const neP = nex * ney * (nez >> 1);
       const bz = (l === 0 && this.o.bz0) ? this.o.bz0 : (nez >= 64 ? 16 : 4);
       const bzC = (l === 0 && this.o.bzC0) ? this.o.bzC0 : (l === 0 && this.o.f16Fast && nez >= 128 ? 16 : ((nez / 2) >= 32 ? 8 : 4));
-      const eTop = this.isPrw ? 2048.0 : 16384.0;
-      const eScale = WF.pow2Floor(eTop / Math.max(this.o.e0 * (1 << l), 1e-30));
+      const eScale = WF.pow2Floor(2048.0 / Math.max(this.o.e0 * (1 << l), 1e-30));
       this.levels.push({
         l, nex, ney, nez, nnx, nny, nnz,
         nn, ndof: 3 * nn, ne, neP,
@@ -291,22 +280,12 @@ export class TopOpt3DFast extends TopOpt3D {
 
     // Design buffers: phi ALWAYS stays f32 (renderer compatibility + exact MM monotonicity)
     this.phi = this.buf(N * F);
-    const aeWords = this.usePackAE ? lv0.neP : N;
-    const desWords = this.usePackDesign ? lv0.neP : N;
+    const aeWords = o.packAE ? lv0.neP : N;
+    const desWords = o.packDesign ? lv0.neP : N;
     this.AE = this.buf(aeWords * F);
     this.dX = this.buf(desWords * F);
     this.dY = this.buf(desWords * F);
-    if (!o.designFast) {
-      this.phiR = this.buf(N * F);
-      this.lin = this.buf(N * F);
-      this.cand = this.buf(N * 16);
-    } else {
-      this.phiR = o.relaxMode === 'jacobi' ? this.buf(N * F) : null;
-      this.lin = this.buf(16);
-      this.cand = null;
-      const freeWords = Math.ceil(this.nelx / 32) * this.nely * this.nelz;
-      this.freeMask = this.isPrw ? null : this.buf(freeWords * 4);
-    }
+    this.phiR = o.relaxMode === 'jacobi' ? this.buf(N * F) : null;
 
     // Reductions, indirect dispatch & scalar slots
     this.maxParts = 1024;
@@ -319,7 +298,7 @@ export class TopOpt3DFast extends TopOpt3D {
     this.indBuf = this.buf(this.maxIndSlots * 16, GPUBufferUsage.INDIRECT);
     this.S = this.buf(SL.NSLOTS * F);
     this.device.queue.writeBuffer(this.S, SL.SCALE * 4, new Float32Array([1]));
-    this.device.queue.writeBuffer(this.S, WF.SL_FAST.DOBJ_DIRTY * 4, new Float32Array([1, 0, -1, 0, 0]));
+    this.device.queue.writeBuffer(this.S, WF.SL_FAST.DOBJ_DIRTY * 4, new Float32Array([1, 0]));
     this.device.queue.writeBuffer(this.S, WF.SL_FAST.SC_R_CUR * 4, new Float32Array([1, 1, 1, 1, 1, 1, 1]));
     this.Srb = this.device.createBuffer({ size: SL.NSLOTS * F, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
   }
@@ -371,7 +350,6 @@ export class TopOpt3DFast extends TopOpt3D {
     }
     this.device.queue.writeBuffer(this.S, (SL.STATE + 48) * 4, new Float32Array([1, 0, 0]));
     this.device.queue.writeBuffer(this.S, SL.SCALE * 4, new Float32Array([1]));
-    this.device.queue.writeBuffer(this.S, WF.SL_FAST.SDS_REJ * 4, new Float32Array([0, -1]));
   }
 
   initDynScalesFromFy(fy) {
@@ -403,7 +381,6 @@ export class TopOpt3DFast extends TopOpt3D {
     this.device.queue.writeBuffer(this.S, SL.FF * 4, new Float32Array([ff]));
     this.device.queue.writeBuffer(this.S, (SL.STATE + 48) * 4, new Float32Array([1, 0, 0]));
     this.device.queue.writeBuffer(this.S, SL.SCALE * 4, new Float32Array([1]));
-    this.device.queue.writeBuffer(this.S, WF.SL_FAST.SDS_REJ * 4, new Float32Array([0, -1]));
     this.initDynScalesFromFy(fy);
     this.patch = { ix0, ix1, iy, iz0, iz1 };
     this.updateLoadPad();
@@ -438,12 +415,6 @@ export class TopOpt3DFast extends TopOpt3D {
     this.padBox = { x0, x1, y0, y1, z0, z1 };
     this.device.queue.writeBuffer(this.padU, 0, new Uint32Array([x0, x1, y0, y1, z0, z1, 1, 0]));
   }
-  opStampLoadPad() {
-    const nwg = Math.max(1, Math.ceil(this.N / 256));
-    const wx = Math.min(nwg, 32768), wy = Math.ceil(nwg / wx);
-    return this.op3D('f3_stamppad', () => WF.stampPadShader(W3.designStruct),
-      this.dpWords(), { 1: this.phi }, wx, wy, 1, { 8: this.padU });
-  }
   // restore the design under the previous pad, save the design under the new one and make it solid (see padMoveShader)
   opMovePad() {
     const pad = Math.max(1, Math.round(this.o.loadPad || 0));
@@ -453,7 +424,7 @@ export class TopOpt3DFast extends TopOpt3D {
     this.device.queue.writeBuffer(this.padMoveU, 0, new Uint32Array([...box(this.padPrev), ...box(this.padBox)]));
     this.padPrev = this.padBox ? { ...this.padBox } : null;
     const nwg = Math.max(1, Math.ceil(cap / 256)), wx = Math.min(nwg, 32768), wy = Math.ceil(nwg / wx);
-    return ['restore', 'save'].map(m => this.op3D(`f3_padmove_${m}`, () => WF.padMoveShader(W3.designStruct, m),
+    return ['restore', 'save'].map(m => this.op3D(`f3_padmove_${m}`, () => WF.padMoveShader(m),
       this.dpWords(), { 1: this.phi, 2: this.padSave }, wx, wy, 1, { 9: this.padMoveU }));
   }
   loadOps(load) { this.setPatchLoad(load); return []; }
@@ -655,7 +626,7 @@ export class TopOpt3DFast extends TopOpt3D {
   opVUpdateAEStats(vIn, Z, vOut, sRZ, sPQ, statsBase, rrSlot, doUpdate = true, cgMeta = null, { f16Z = null, commitScales = false } = {}) {
     const lv = this.levels[0];
     const zF16 = doUpdate && (f16Z !== null ? f16Z : (Z === this.z ? !!this.o.packL0Z : !!this.o.packP));
-    const f16AE = this.usePackAE;
+    const f16AE = !!this.o.packAE;
     const gx = Math.ceil(lv.nex / 16), gy = Math.ceil(lv.ney / 16), gz = Math.ceil(lv.nez / lv.bz);
     const words = [...this.gridWords(lv), ['u', sRZ], ['u', sPQ], ['f', 1 / (this.Cref || 1)], ['u', 0]];
     const binds = { 1: vIn, 3: lv.E, 4: lv.MASK, 7: this.AE, 8: this.PART_BIG };
@@ -742,16 +713,11 @@ export class TopOpt3DFast extends TopOpt3D {
 
   interpOp() {
     if (!this.o.packE) {
-      if (!this.isPrw) return super.interpOp();
-      return this.dop(`interp3_${this.modelTag}`,
-        () => W3.elemKernel(this.designHelpersFast, `
-@group(0) @binding(1) var<storage, read> PHI: array<f32>;
-@group(0) @binding(2) var<storage, read_write> E: array<f32>;`, 'E[i] = Ei(PHI[i]);'),
-        { 1: this.phi, 2: this.E });
+      return this.dop('f3_interpE', WF.interpEShader, { 1: this.phi, 2: this.E });
     }
     const lv0 = this.levels[0];
-    return this.op(`f3_interpE16_${this.modelTag}`,
-      () => WF.interpPackedEShader(W3.designStruct, this.designHelpersFast, { eScale: lv0.eScale }),
+    return this.op('f3_interpE16',
+      () => WF.interpPackedEShader({ eScale: lv0.eScale }),
       this.dpWords(), { 1: this.phi, 2: this.E }, lv0.neP);
   }
 
@@ -849,73 +815,36 @@ export class TopOpt3DFast extends TopOpt3D {
     rec(0, rhs);
   }
 
-  // ------------------------------------------------------------------ Phase-3/4 fast design op builders
-  get designHelpersFast() {
-    if (this.isPrw) {
-      if (this.o.prwFloor0) {
-        return `
-fn Ei(x: f32) -> f32 { let t = max(x, 0.0); return P.emin + (t * t) * (P.e0 - P.emin); }
-fn dEi(x: f32) -> f32 { let t = max(x, 0.0); return 2.0 * t * (P.e0 - P.emin); }
-fn d2Ei(x: f32) -> f32 { return select(0.0, 2.0 * (P.e0 - P.emin), x > 0.0); }
-fn psi(x: f32) -> f32 { return x * x * (1.0 - x) * (1.0 - x); }
-fn dpsi(x: f32) -> f32 { return 2.0 * x * (1.0 - x) * (1.0 - 2.0 * x); }
-`;
-      }
-      return `
-fn Ei(x: f32) -> f32 { return P.emin + (x * x) * (P.e0 - P.emin); }
-fn dEi(x: f32) -> f32 { return 2.0 * x * (P.e0 - P.emin); }
-fn d2Ei(x: f32) -> f32 { return 2.0 * (P.e0 - P.emin); }
-fn psi(x: f32) -> f32 { return x * x * (1.0 - x) * (1.0 - x); }
-fn dpsi(x: f32) -> f32 { return 2.0 * x * (1.0 - x) * (1.0 - 2.0 * x); }
-`;
-    }
-    if (this.o.pen === 3) {
-      return `
-fn Ei(x: f32) -> f32 { let t = clamp(x, 0.0, 1.0); return P.emin + (t * t * t) * (P.e0 - P.emin); }
-fn dEi(x: f32) -> f32 { let t = clamp(x, 0.0, 1.0); return 3.0 * (t * t) * (P.e0 - P.emin); }
-fn d2Ei(x: f32) -> f32 { let t = clamp(x, 0.0, 1.0); return 6.0 * t * (P.e0 - P.emin); }
-fn psi(x: f32) -> f32 { return x * x * (1.0 - x) * (1.0 - x); }
-fn dpsi(x: f32) -> f32 { return 2.0 * x * (1.0 - x) * (1.0 - 2.0 * x); }
-`;
-    }
-    return this.helpers;
-  }
-
-  opGradBlurX(OUT, { sdsMask = false, doObj = false, statsBase = SL.STATS } = {}) {
+  // ------------------------------------------------------------------ phase-field design op builders
+  opGradBlurX(OUT, { doObj = false, statsBase = SL.STATS } = {}) {
     const lv0 = this.levels[0];
     const o = this.o;
-    const prw = this.isPrw;
-    const useMask = !prw && sdsMask;
     const usePad = this.useLoadPad;
-    const f16AE = this.usePackAE;
-    const f16Out = this.usePackDesign;
+    const f16AE = !!o.packAE;
+    const f16Out = !!o.packDesign;
     const gScale = f16Out ? this.gScale : 1.0;
     const bz = Math.min(lv0.bz, 16); // keep gradBlurX Z-tile 16 for high occupancy across 2x256 XY WGs
     const gx = Math.ceil(lv0.nex / 256), gy = lv0.ney, gz = Math.ceil(lv0.nez / bz);
     const binds = { 1: this.phi, 2: this.AE, 3: OUT };
-    if (useMask) binds[4] = this.freeMask;
     if (doObj) binds[5] = this.PART_BIG;
     const extraU = usePad ? { 8: this.padU } : null;
-    const key = `f3_gradbx_p${o.sdsPasses}_w${o.sdsW}_m${useMask ? 1 : 0}_pd${usePad ? 1 : 0}_o${doObj ? 1 : 0}_a${f16AE ? 1 : 0}_d${f16Out ? 1 : 0}_gs${gScale}_bz${bz}_${this.modelTag}`;
+    const key = `f3_gradbx_p${o.sdsPasses}_w${o.sdsW}_pd${usePad ? 1 : 0}_o${doObj ? 1 : 0}_a${f16AE ? 1 : 0}_d${f16Out ? 1 : 0}_gs${gScale}_bz${bz}`;
     const p1 = this.op3D(key,
-      () => WF.gradBlurXShader(W3.designStruct, this.designHelpersFast, {
-        passes: o.sdsPasses, w: o.sdsW, sdsMask: useMask, doObj, bz,
-        f16AE, aeScale: this.aeScale, f16Out, gScale, prw, usePad,
+      () => WF.gradBlurXShader({
+        passes: o.sdsPasses, w: o.sdsW, doObj, bz,
+        f16AE, aeScale: this.aeScale, f16Out, gScale, usePad,
       }),
       this.dpWords(), binds, gx, gy, gz, extraU);
     if (!doObj) return [p1];
-    const p2 = this.opReduceFinalFast(gx * gy * gz, prw ? [statsBase + 3, statsBase + 4, statsBase + 5, statsBase + 6] : [statsBase + 3, statsBase + 4, statsBase + 5, -1]);
+    const p2 = this.opReduceFinalFast(gx * gy * gz, [statsBase + 3, statsBase + 4, statsBase + 5, statsBase + 6]);
     return [p1, p2];
   }
 
-  opBlur1dWide(axis, X, Y, { fuseScale = false, sdsUseHc = false, applyFreeMask = false, applyPadMask = false } = {}) {
+  opBlur1dWide(axis, X, Y, { fuseScale = false, applyPadMask = false } = {}) {
     const lv0 = this.levels[0];
     const o = this.o;
-    const prw = this.isPrw;
-    const useFreeMask = !prw && applyFreeMask;
     const usePad = !!(applyPadMask && this.useLoadPad && axis === 2 && !fuseScale);
-    const f16XY = this.usePackDesign;
-    const f16AE = this.usePackAE;
+    const f16XY = !!o.packDesign;
     const gInvScale = (f16XY && fuseScale) ? (1.0 / this.gScale) : 1.0;
     const dScale = (f16XY && fuseScale) ? this.dScale : 1.0;
     const tile = o.sdsPasses <= 8 ? 64 : 32;
@@ -924,38 +853,35 @@ fn dpsi(x: f32) -> f32 { return 2.0 * x * (1.0 - x) * (1.0 - 2.0 * x); }
     else if (axis === 1) { gx = Math.ceil(lv0.nex / 32); gy = Math.ceil(lv0.ney / tile); gz = f16XY ? (lv0.nez >> 1) : lv0.nez; }
     else { gx = Math.ceil(lv0.nex / 32); gy = lv0.ney; gz = Math.ceil(lv0.nez / tile); }
     const words = this.dpWords();
-    if (fuseScale) words[W3.MV_WORD] = ['f', o.sdsTau];
+    if (fuseScale) words[WF.MV_WORD] = ['f', o.sdsTau];
     const binds = { 1: X, 2: Y };
-    if (fuseScale) { binds[3] = this.phi; if (sdsUseHc) binds[4] = this.AE; }
-    if (useFreeMask) binds[3] = this.freeMask;
+    if (fuseScale) binds[3] = this.phi;
     const extraU = usePad ? { 8: this.padU } : null;
-    const key = `f3_blur${axis}_p${o.sdsPasses}_w${o.sdsW}_sc${fuseScale ? 1 : 0}_hc${sdsUseHc ? 1 : 0}_fm${useFreeMask ? 1 : 0}_pd${usePad ? 1 : 0}_d${f16XY ? 1 : 0}_a${f16AE ? 1 : 0}_gi${gInvScale}_ds${dScale}_${this.modelTag}`;
+    const key = `f3_blur${axis}_p${o.sdsPasses}_w${o.sdsW}_sc${fuseScale ? 1 : 0}_pd${usePad ? 1 : 0}_d${f16XY ? 1 : 0}_gi${gInvScale}_ds${dScale}`;
     return this.op3D(key,
-      () => WF.blur1dWideShader(axis, W3.designStruct, this.designHelpersFast, {
-        passes: o.sdsPasses, w: o.sdsW, fuseScale, sdsUseHc, applyFreeMask: useFreeMask,
-        f16XY, f16AE, aeScale: this.aeScale, gInvScale, dScale, prw, usePad,
+      () => WF.blur1dWideShader(axis, {
+        passes: o.sdsPasses, w: o.sdsW, fuseScale,
+        f16XY, gInvScale, dScale, usePad,
       }),
       words, binds, gx, gy, gz, extraU);
   }
 
   opMmEvalSelect(D, sb) {
     const lv0 = this.levels[0];
-    const prw = this.isPrw;
-    const f16AE = this.usePackAE;
-    const f16D = this.usePackDesign;
+    const f16AE = !!this.o.packAE;
+    const f16D = !!this.o.packDesign;
     const dInvScale = f16D ? (1.0 / this.dScale) : 1.0;
     const bz = Math.min(lv0.bz, 16);
     const gx = Math.ceil(lv0.nex / 16), gy = Math.ceil(lv0.ney / 16), gz = Math.ceil(lv0.nez / bz);
     const nparts = gx * gy * gz;
-    const p1 = this.op3D(`f3_mmevald_a${f16AE ? 1 : 0}_d${f16D ? 1 : 0}_di${dInvScale}_bz${bz}_${this.modelTag}`,
-      () => WF.mmEvalDeltaShader(W3.designStruct, this.designHelpersFast, {
-        bz, f16AE, aeScale: this.aeScale, f16D, dInvScale, prw,
+    const p1 = this.op3D(`f3_mmevald_a${f16AE ? 1 : 0}_d${f16D ? 1 : 0}_di${dInvScale}_bz${bz}`,
+      () => WF.mmEvalDeltaShader({
+        bz, f16AE, aeScale: this.aeScale, f16D, dInvScale,
       }),
       this.dpWords(sb), { 1: this.phi, 2: this.AE, 3: D, 4: this.S, 5: this.PART_BIG }, gx, gy, gz);
     const fw = this.dpWords(sb);
-    fw[21] = ['u', nparts];
-    const p2 = this.op3D('f3_mmselfin',
-      () => WF.mmSelectFinalShader(W3.designStruct),
+    fw[WF.NPARTS_WORD] = ['u', nparts];
+    const p2 = this.op3D('f3_mmselfin', WF.mmSelectFinalShader,
       fw, { 1: this.PART_BIG, 2: this.S }, 1, 1, 1);
     return [p1, p2];
   }
@@ -963,10 +889,9 @@ fn dpsi(x: f32) -> f32 { return 2.0 * x * (1.0 - x) * (1.0 - 2.0 * x); }
   opSelectRelaxInterp(D, sb, { mode = 'rb0', useStep = true, writeE = true, fusePoolE1 = false } = {}) {
     const lv0 = this.levels[0];
     const lv1 = this.levels[1];
-    const prw = this.isPrw;
     const usePad = this.useLoadPad;
-    const f16AE = this.usePackAE;
-    const f16D = this.usePackDesign;
+    const f16AE = !!this.o.packAE;
+    const f16D = !!this.o.packDesign;
     const dInvScale = f16D ? (1.0 / this.dScale) : 1.0;
     const f16E = lv0.f16E;
     const doPool1 = (mode === 'jacobi' && writeE && fusePoolE1 && lv1);
@@ -978,25 +903,24 @@ fn dpsi(x: f32) -> f32 { return 2.0 * x * (1.0 - x) * (1.0 - 2.0 * x); }
     if (writeE) binds[6] = this.E;
     if (doPool1) binds[7] = lv1.E;
     const extraU = usePad ? { 8: this.padU } : null;
-    const key = `f3_sri_${mode}_st${useStep ? 1 : 0}_e${writeE ? 1 : 0}_p1${doPool1 ? 1 : 0}_pd${usePad ? 1 : 0}_a${f16AE ? 1 : 0}_d${f16D ? 1 : 0}_fe${f16E ? 1 : 0}_di${dInvScale}_bz${bz}_${this.modelTag}`;
+    const key = `f3_sri_${mode}_st${useStep ? 1 : 0}_e${writeE ? 1 : 0}_p1${doPool1 ? 1 : 0}_pd${usePad ? 1 : 0}_a${f16AE ? 1 : 0}_d${f16D ? 1 : 0}_fe${f16E ? 1 : 0}_di${dInvScale}_bz${bz}`;
     return this.op3D(key,
-      () => WF.selectRelaxInterpShader(W3.designStruct, this.designHelpersFast, {
+      () => WF.selectRelaxInterpShader({
         mode, useStep, writeE, fusePoolE1: doPool1, bz,
         f16AE, aeScale: this.aeScale, f16D, dInvScale, f16E,
-        eScale0: lv0.eScale, eScale1: lv1 ? lv1.eScale : 8192.0, prw, usePad,
+        eScale0: lv0.eScale, eScale1: lv1 ? lv1.eScale : 1024.0, usePad,
       }),
       this.dpWords(sb), binds, gx, gy, gz, extraU);
   }
 
   opDobjFast(base = SL.STATS) {
     const lv0 = this.levels[0];
-    const prw = this.isPrw;
     const bz = Math.min(lv0.bz, 16);
     const gx = Math.ceil(lv0.nex / 16), gy = Math.ceil(lv0.ney / 16), gz = Math.ceil(lv0.nez / bz);
-    const p1 = this.op3D(`f3_dobj_bz${bz}_${this.modelTag}`,
-      () => WF.dobjFastShader(W3.designStruct, this.designHelpersFast, { bz, prw }),
+    const p1 = this.op3D(`f3_dobj_bz${bz}`,
+      () => WF.dobjFastShader({ bz }),
       this.dpWords(), { 1: this.phi, 2: this.PART_BIG }, gx, gy, gz);
-    const p2 = this.opReduceFinalFast(gx * gy * gz, prw ? [base + 3, base + 4, base + 5, base + 6] : [base + 3, base + 4, base + 5, -1]);
+    const p2 = this.opReduceFinalFast(gx * gy * gz, [base + 3, base + 4, base + 5, base + 6]);
     return [p1, p2];
   }
 
@@ -1025,10 +949,7 @@ fn dpsi(x: f32) -> f32 { return 2.0 * x * (1.0 - x) * (1.0 - 2.0 * x); }
     const p1 = this.op3D(`f3_soastats_r${f16R ? 1 : 0}`, () => WF.soaStatsShader({ f16R }), this.gridWords(lv0),
       binds, nparts, 1, 1, { 9: this.loadU });
     const p2 = this.opReduceFinalFast(nparts, [base, base + 1, base + 2, -1]);
-    const dobj = (this.o.designFast || this.isPrw)
-      ? this.opDobjFast(base)
-      : this.opReduce('dobj', W3.designReduce.objective, [this.phi], this.N, [base + 3, base + 4, base + 5], this.dpWords());
-    return [p1, p2, ...dobj];
+    return [p1, p2, ...this.opDobjFast(base)];
   }
 
   auditEvalOps() {
@@ -1106,7 +1027,6 @@ fn dpsi(x: f32) -> f32 { return 2.0 * x * (1.0 - x) * (1.0 - 2.0 * x); }
     this.vIdx = 0;
     this.v = this.vBufs[0];
     this.p = this.pBufs[0];
-    if (!this.o.designFast) this.device.queue.writeBuffer(this.lin, 0, new Float32Array(this.N));
     this.device.queue.writeBuffer(this.S, SL.SCALE * 4, new Float32Array([1]));
     this.device.queue.writeBuffer(this.S, (SL.STATE + 48) * 4, new Float32Array([1, 0, 0]));
     if (this.lastFy !== undefined) this.initDynScalesFromFy(this.lastFy);
@@ -1121,26 +1041,25 @@ fn dpsi(x: f32) -> f32 { return 2.0 * x * (1.0 - x) * (1.0 - 2.0 * x); }
     await this.tightSolve(1e-6, 400);
     const r = await this.submit([{ name: 's', ops: this.auditEvalOps() }]);
     this.Cref = r.S[SL.STATS];
-    this.device.queue.writeBuffer(this.S, WF.SL_FAST.DOBJ_DIRTY * 4, new Float32Array([0, 0, -1, 0, 0]));
+    this.device.queue.writeBuffer(this.S, WF.SL_FAST.DOBJ_DIRTY * 4, new Float32Array([0, 0]));
     this.progs.clear();
     this.iter = 0;
     return this.Cref;
   }
 
-  // ------------------------------------------------------------------ MM program (fast state + Phase-3/4 design)
+  // ------------------------------------------------------------------ MM program
   mmProgram(parity = this.vIdx) {
     const key = 'mm_' + parity;
     let pr = this.progs.get(key);
     if (pr) return pr;
     const o = this.o, N = this.N;
-    const lv0 = this.levels[0];
     const vIn = this.vBufs[parity], vOut = this.vBufs[1 - parity];
     const pIn = this.pBufs[parity], pOut = this.pBufs[1 - parity];
     const k = o.stateSteps;
     const usesDyn = this.usesDynScales;
 
     const useAdaptive2 = (k === 1 && o.adaptiveState >= 2);
-    const useIndDesign = (o.designFast && (o.gateSkip || o.sdsSkipAfter > 0 || o.fuseDobj));
+    const useIndDesign = !!(o.gateSkip || o.fuseDobj);
     const indEntries = [];
     const indMap = new Map();
     const wrapInd = (op, groupId) => {
@@ -1239,198 +1158,53 @@ fn dpsi(x: f32) -> f32 { return 2.0 * x * (1.0 - x) * (1.0 - 2.0 * x); }
     }
 
     // Stats, Design & Update phases
-    let stats, design, update, hier;
+    const stats = [];
     let designCtrlPlaceholder = -1;
-
-    if (!o.designFast) {
-      const prw = this.isPrw;
-      const mtag = this.modelTag;
-      const hlp = prw ? this.designHelpersFast : this.helpers;
-      const ekM = (decls, body) => () => W3.elemKernel(hlp, decls, body);
-      stats = prw
-        ? this.opDobjFast(SL.STATS)
-        : [...this.opReduce('dobj', W3.designReduce.objective, [this.phi], N, [SL.STATS + 3, SL.STATS + 4, SL.STATS + 5], this.dpWords())];
-      design = [];
-      const dw = [['u', this.nelx], ['u', this.nely], ['u', this.nelz], ['f', o.sdsW]];
-      for (let t = 0; t < o.mmInner; t++) {
-        const sb = SL.MM + 8 * t;
-        if (prw) {
-          design.push(this.dop(`sds_grad3_${mtag}`, ekM(`
-@group(0) @binding(1) var<storage, read> PHI: array<f32>;
-@group(0) @binding(2) var<storage, read> AE: array<f32>;
-@group(0) @binding(4) var<storage, read_write> G: array<f32>;`, `
-  ${W3.lapCode('PHI')}
-  let a = AE[i];
-  let e = Ei(ce); let de = dEi(ce);
-  G[i] = -a * de / (e * e) + 2.0 * P.nun * ce + P.gamn * (P.eps * lap + dpsi(ce) / P.eps);`), { 1: this.phi, 2: this.AE, 4: this.dX }));
-        } else {
-          design.push(this.dop('sds_grad3', () => W3.sdsGradShader(this.helpers), { 1: this.phi, 2: this.AE, 4: this.dX }));
-        }
-        let cur = this.dX, oth = this.dY;
-        const blur = () => {
-          for (let p = 0; p < o.sdsPasses; p++) for (let ax = 0; ax < 3; ax++) {
-            design.push(this.op('diff3_' + ax, () => W3.diff1dShader(ax), dw, { 1: cur, 2: oth }, N));
-            [cur, oth] = [oth, cur];
-          }
-        };
-        blur();
-        const sw = this.dpWords(); sw[W3.MV_WORD] = ['f', o.sdsTau];
-        design.push(this.op(prw ? `sds_scale3_${mtag}` : 'sds_scale3', ekM(`
-@group(0) @binding(1) var<storage, read> KG: array<f32>;
-@group(0) @binding(2) var<storage, read_write> Y: array<f32>;
-@group(0) @binding(3) var<storage, read> PHI: array<f32>;`, `
-  let v = KG[i]; let ce = PHI[i];
-  let dw = max(2.0 - 12.0 * ce * (1.0 - ce), 0.35);
-  let h = ${prw ? '2.0 * P.nun + ' : ''}P.gamn * dw / P.eps + abs(v) / max(P.mv, 1e-4) + 1e-30;
-  Y[i] = -v / h;`), sw, { 1: cur, 2: oth, 3: this.phi }, N));
-        [cur, oth] = [oth, cur];
-        blur();
-        design.push(this.dop(prw ? `dladder3_${mtag}` : 'dladder3', ekM(`
-@group(0) @binding(1) var<storage, read> PHI: array<f32>;
-@group(0) @binding(2) var<storage, read> D: array<f32>;
-@group(0) @binding(3) var<storage, read_write> CAND: array<vec4f>;
-@group(0) @binding(4) var<storage, read> S: array<f32>;`, `
-  let s = vec4f(P.s0, P.s1, P.s2, P.s3) * S[126u];
-  CAND[i] = ${prw ? 'vec4f(PHI[i]) + clamp(s * D[i], vec4f(-P.mv), vec4f(P.mv))' : 'clamp(vec4f(PHI[i]) + clamp(s * D[i], vec4f(-P.mv), vec4f(P.mv)), vec4f(0.0), vec4f(1.0))'};`), { 1: this.phi, 2: cur, 3: this.cand, 4: this.S }));
-        if (prw) {
-          const nparts = Math.min(this.maxParts, Math.max(1, Math.ceil(N / 256)));
-          const p1 = this.op(`red3_mmeval_${mtag}`, () => W2.reduceShader({
-            uniformStruct: W3.designStruct, helpers: hlp,
-            bindings: [{ name: 'PHI' }, { name: 'AE' }, { name: 'CAND', type: 'vec4f' }, { name: 'LIN' }],
-            expr: `
-  let sxy = P.nex * P.ney;
-  let ex = i % P.nex; let ey = (i / P.nex) % P.ney; let ez = i / sxy;
-  let a = AE[i];
-  let cv = CAND[i];
-  var ec = vec4f(Ei(cv.x), Ei(cv.y), Ei(cv.z), Ei(cv.w));
-  var edge = vec4f(0.0);
-  if (ex + 1u < P.nex) { let d = cv - CAND[i + 1u]; edge += d * d; }
-  if (ey + 1u < P.ney) { let d = cv - CAND[i + P.nex]; edge += d * d; }
-  if (ez + 1u < P.nez) { let d = cv - CAND[i + sxy]; edge += d * d; }
-  let ps = vec4f(psi(cv.x), psi(cv.y), psi(cv.z), psi(cv.w));
-  c0 = a / ec + P.nun * cv * cv + P.gamn * (0.5 * P.eps * edge + ps / P.eps) + LIN[i] * cv;
-  let p = PHI[i];
-  var e1 = 0.0;
-  if (ex + 1u < P.nex) { let d = p - PHI[i + 1u]; e1 += d * d; }
-  if (ey + 1u < P.ney) { let d = p - PHI[i + P.nex]; e1 += d * d; }
-  if (ez + 1u < P.nez) { let d = p - PHI[i + sxy]; e1 += d * d; }
-  c1 = vec4f(a / Ei(p) + P.nun * p * p + P.gamn * (0.5 * P.eps * e1 + psi(p) / P.eps) + LIN[i] * p, 0.0, 0.0, 0.0);`,
-          }), this.dpWords(), { 1: this.PART, 2: this.phi, 3: this.AE, 4: this.cand, 5: this.lin }, { wg: nparts });
-          const p2 = this.op('redfinal', W2.reduceFinalShader,
-            [['u', nparts], ['i', sb], ['i', sb + 1], ['i', sb + 2], ['i', sb + 3], ['i', sb + 4], ['i', -1], ['i', -1], ['i', -1]],
-            { 1: this.PART, 2: this.S }, { wg: 1 });
-          design.push(p1, p2);
-        } else {
-          design.push(...this.opReduce('mmeval', W3.designReduce.mmEval, [this.phi, this.AE, this.cand, this.lin], N, [sb, sb + 1, sb + 2, sb + 3, sb + 4], this.dpWords()));
-        }
-        design.push(this.dop('mmsel3', this.ek('mmsel', `
-@group(0) @binding(1) var<storage, read_write> PHI: array<f32>;
-@group(0) @binding(2) var<storage, read> CAND: array<vec4f>;
-@group(0) @binding(3) var<storage, read_write> S: array<f32>;`, `
-  let b = P.sbase;
-  let m = vec4f(S[b], S[b + 1u], S[b + 2u], S[b + 3u]);
-  var best = S[b + 4u]; var k = -1;
-  let ok = S[P.gslot] <= P.gmax * S[P.ffslot];
-  if (ok) { for (var j = 0; j < 4; j++) { if (m[j] < best) { best = m[j]; k = j; } } }
-  if (k >= 0) { PHI[i] = CAND[i][k]; }
-  if (i == 0u) {
-    S[b + 5u] = f32(k);
-    let sc = S[126u];
-    if (ok && k == 0) { S[126u] = min(sc * 2.0, P.smax); }
-    if (ok && (k == 3 || k < 0)) { S[126u] = max(sc * 0.5, 1e-3); }
-  }`), { 1: this.phi, 2: this.cand, 3: this.S }, sb));
-        for (let r = 0; r < o.relaxSteps; r++) {
-          if (prw) {
-            design.push(this.dop(`relax3_${mtag}`, ekM(`
-@group(0) @binding(1) var<storage, read> PHI: array<f32>;
-@group(0) @binding(2) var<storage, read> AE: array<f32>;
-@group(0) @binding(3) var<storage, read> LIN: array<f32>;
-@group(0) @binding(4) var<storage, read_write> OUT: array<f32>;
-@group(0) @binding(5) var<storage, read> S: array<f32>;`, `
-  ${W3.lapCode('PHI')}
-  let ok = S[P.gslot] <= P.gmax * S[P.ffslot];
-  if (!ok) { OUT[i] = ce; return; }
-  let a = AE[i]; let lin = LIN[i];
-  let gq = P.gamn * P.eps; let gWell = P.gamn / P.eps;
-  let e = Ei(ce); let de = dEi(ce); let d2e = d2Ei(ce);
-  let gr = -a * de / (e * e) + 2.0 * P.nun * ce + lin + gWell * dpsi(ce) + gq * lap;
-  let fc = a * (2.0 * de * de / (e * e * e) - d2e / (e * e));
-  let dw = max(2.0 - 12.0 * ce * (1.0 - ce), 2.0);
-  let h = max(fc, 0.0) + 2.0 * P.nun + gWell * dw + 2.0 * gq * nb + 1e-30;
-  let st = clamp(-gr / h, -P.mv, P.mv);
-  var best = 0.0; var bv = 0.0;
-  var s = st;
-  for (var k = 0; k < 4; k++) {
-    let x = ce + s; let d = s;
-    let exv = Ei(x);
-    let dComp = a * (e - exv) / (e * exv);
-    let dPsi = d * (1.0 - x - ce) * (x * (1.0 - x) + ce * (1.0 - ce));
-    let v = dComp + gWell * dPsi + (2.0 * P.nun * ce + lin + gq * lap) * d + (P.nun + gq * nb) * d * d;
-    if (v < bv) { bv = v; best = d; }
-    s *= 0.5;
-  }
-  OUT[i] = ce + best;`), { 1: this.phi, 2: this.AE, 3: this.lin, 4: this.phiR, 5: this.S }));
-          } else {
-            design.push(this.dop('relax3', () => W3.relaxShader(this.helpers), { 1: this.phi, 2: this.AE, 3: this.lin, 4: this.phiR, 5: this.S }));
-          }
-          design.push(this.vec('copy', this.phi, this.phiR, N));
-        }
-      }
-      update = [this.interpOp()];
-      hier = this.hierarchyOps();
-    } else {
-      const useSdsMask = !this.isPrw && !!o.sdsMask;
-      if (useSdsMask && !this.freeMask) {
-        const freeWords = Math.ceil(this.nelx / 32) * this.nely * this.nelz;
-        this.freeMask = this.buf(freeWords * 4);
-      }
-      stats = [];
-      if (useIndDesign) {
-        designCtrlPlaceholder = stats.length;
-        stats.push(null);
-      }
-      const dobjOps = this.opDobjFast(SL.STATS);
-      if (o.fuseDobj) {
-        for (const op of dobjOps) stats.push(wrapInd(op, WF.IND_GROUP.DOBJ));
-      } else {
-        stats.push(...dobjOps);
-      }
-
-      const canFusePool1 = !!(o.fusePoolE && o.relaxSteps >= 1 && o.relaxMode === 'jacobi' && this.levels.length >= 2);
-      design = [];
-      for (let t = 0; t < o.mmInner; t++) {
-        const sb = SL.MM + 8 * t;
-        const isLastInner = (t === o.mmInner - 1);
-        const doObjHere = o.fuseDobj && (t === 0);
-
-        for (const op of this.opGradBlurX(this.dX, { sdsMask: useSdsMask, doObj: doObjHere })) {
-          design.push(maybeInd(op, WF.IND_GROUP.SDS));
-        }
-        design.push(maybeInd(this.opBlur1dWide(1, this.dX, this.dY), WF.IND_GROUP.SDS));
-        design.push(maybeInd(this.opBlur1dWide(2, this.dY, this.dX, { fuseScale: true, sdsUseHc: o.sdsUseHc }), WF.IND_GROUP.SDS));
-        design.push(maybeInd(this.opBlur1dWide(0, this.dX, this.dY), WF.IND_GROUP.SDS));
-        design.push(maybeInd(this.opBlur1dWide(1, this.dY, this.dX), WF.IND_GROUP.SDS));
-        design.push(maybeInd(this.opBlur1dWide(2, this.dX, this.dY, { applyFreeMask: useSdsMask, applyPadMask: this.useLoadPad }), WF.IND_GROUP.SDS));
-        for (const op of this.opMmEvalSelect(this.dY, sb)) {
-          design.push(maybeInd(op, WF.IND_GROUP.SDS));
-        }
-        for (let r = 0; r < o.relaxSteps; r++) {
-          const useStep = (r === 0);
-          const writeE = isLastInner && (r === o.relaxSteps - 1);
-          if (o.relaxMode === 'rb') {
-            design.push(maybeInd(this.opSelectRelaxInterp(this.dY, sb, { mode: 'rb0', useStep, writeE: writeE && !o.packE }), WF.IND_GROUP.DESIGN));
-            design.push(maybeInd(this.opSelectRelaxInterp(this.dY, sb, { mode: 'rb1', useStep, writeE }), WF.IND_GROUP.DESIGN));
-          } else {
-            design.push(maybeInd(this.opSelectRelaxInterp(this.dY, sb, {
-              mode: 'jacobi', useStep, writeE, fusePoolE1: writeE && canFusePool1,
-            }), WF.IND_GROUP.DESIGN));
-            design.push(maybeInd(this.vec('copy', this.phi, this.phiR, N), WF.IND_GROUP.DESIGN));
-          }
-        }
-      }
-      update = o.relaxSteps >= 1 ? [] : [maybeInd(this.interpOp(), WF.IND_GROUP.DESIGN)];
-      hier = this.hierarchyOps({ skipPool1: canFusePool1 }).map(op => maybeInd(op, WF.IND_GROUP.HIER));
+    if (useIndDesign) {
+      designCtrlPlaceholder = stats.length;
+      stats.push(null);
     }
+    const dobjOps = this.opDobjFast(SL.STATS);
+    if (o.fuseDobj) {
+      for (const op of dobjOps) stats.push(wrapInd(op, WF.IND_GROUP.DOBJ));
+    } else {
+      stats.push(...dobjOps);
+    }
+
+    const canFusePool1 = !!(o.fusePoolE && o.relaxSteps >= 1 && o.relaxMode === 'jacobi' && this.levels.length >= 2);
+    const design = [];
+    for (let t = 0; t < o.mmInner; t++) {
+      const sb = SL.MM + 8 * t;
+      const isLastInner = (t === o.mmInner - 1);
+      const doObjHere = o.fuseDobj && (t === 0);
+
+      for (const op of this.opGradBlurX(this.dX, { doObj: doObjHere })) {
+        design.push(maybeInd(op, WF.IND_GROUP.DESIGN));
+      }
+      design.push(maybeInd(this.opBlur1dWide(1, this.dX, this.dY), WF.IND_GROUP.DESIGN));
+      design.push(maybeInd(this.opBlur1dWide(2, this.dY, this.dX, { fuseScale: true }), WF.IND_GROUP.DESIGN));
+      design.push(maybeInd(this.opBlur1dWide(0, this.dX, this.dY), WF.IND_GROUP.DESIGN));
+      design.push(maybeInd(this.opBlur1dWide(1, this.dY, this.dX), WF.IND_GROUP.DESIGN));
+      design.push(maybeInd(this.opBlur1dWide(2, this.dX, this.dY, { applyPadMask: this.useLoadPad }), WF.IND_GROUP.DESIGN));
+      for (const op of this.opMmEvalSelect(this.dY, sb)) {
+        design.push(maybeInd(op, WF.IND_GROUP.DESIGN));
+      }
+      for (let r = 0; r < o.relaxSteps; r++) {
+        const useStep = (r === 0);
+        const writeE = isLastInner && (r === o.relaxSteps - 1);
+        if (o.relaxMode === 'rb') {
+          design.push(maybeInd(this.opSelectRelaxInterp(this.dY, sb, { mode: 'rb0', useStep, writeE: writeE && !o.packE }), WF.IND_GROUP.DESIGN));
+          design.push(maybeInd(this.opSelectRelaxInterp(this.dY, sb, { mode: 'rb1', useStep, writeE }), WF.IND_GROUP.DESIGN));
+        } else {
+          design.push(maybeInd(this.opSelectRelaxInterp(this.dY, sb, {
+            mode: 'jacobi', useStep, writeE, fusePoolE1: writeE && canFusePool1,
+          }), WF.IND_GROUP.DESIGN));
+          design.push(maybeInd(this.vec('copy', this.phi, this.phiR, N), WF.IND_GROUP.DESIGN));
+        }
+      }
+    }
+    const update = o.relaxSteps >= 1 ? [] : [maybeInd(this.interpOp(), WF.IND_GROUP.DESIGN)];
+    const hier = this.hierarchyOps({ skipPool1: canFusePool1 }).map(op => maybeInd(op, WF.IND_GROUP.DESIGN));
 
     if (indEntries.length > 0) {
       const tbl = new Uint32Array(indEntries.length * 4);
@@ -1449,8 +1223,7 @@ fn dpsi(x: f32) -> f32 { return 2.0 * x * (1.0 - x) * (1.0 - 2.0 * x); }
       if (designCtrlPlaceholder >= 0) {
         stats[designCtrlPlaceholder] = this.op3D('f3_desctrl', WF.designControlShader,
           [['u', indEntries.length], ['u', gslot], ['u', ffslot], ['f', gmax],
-            ['u', o.mmInner], ['u', SL.MM], ['u', o.sdsSkipAfter], ['u', o.sdsRetryEvery],
-            ['u', o.gateSkip ? 1 : 0], ['u', o.fuseDobj ? 1 : 0], ['u', 0], ['u', 0]],
+            ['u', o.mmInner], ['u', SL.MM], ['u', o.gateSkip ? 1 : 0], ['u', o.fuseDobj ? 1 : 0]],
           { 1: this.S, 2: indTableBuf, 3: this.indBuf }, 1, 1, 1);
       }
     }
