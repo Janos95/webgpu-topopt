@@ -39,13 +39,20 @@ let kf = MANUAL_K ?? 1, acc = 0, cEst = null, rEst = null, encEma = null;
 // ?readback=1: render into a buffer and blit through a 2D canvas (headless browsers without a GPU swap chain)
 const READBACK = qs.get('readback') === '1';
 
-const msg = $('msg'), canvas = $('gpu'), stage = $('stage');
+const msg = $('msg'), canvas = $('gpu'), overlay = $('overlay'), stage = $('stage');
 let device, ctx, format, solver, R, rbBuf, rbBusy = false;
 let running = true, busy = true, inflight = 0, frames = 0, fpsT0 = performance.now(), fps = 0;
 let updates = 0, updT0 = performance.now(), updRate = 0, updCount = 0, stats = null, startT = 0, viewDirty = true;
-// camera: slow automatic orbit until the user drags; drag = orbit, wheel = zoom
+// camera: drag = orbit, wheel = zoom (?orbit=1: slow automatic orbit until the first drag)
 const cam = { az: 0.75, el: 0.36, dist: 3.1, fov: 32 };
-let autoOrbit = !qs.has('still'), lastT = performance.now();
+let autoOrbit = qs.get('orbit') === '1', lastT = performance.now();
+// load: moved with the gizmo. After a move the design step runs without the active-set mask for a while: with
+// E(phi) = Emin + phi^3 empty cells have zero compliance gradient, so the masked step cannot grow material toward a
+// load that now sits in empty space; the unmasked (blurred) step can. Steps are still accepted only when they lower
+// the surrogate, so the iteration stays monotone. The mask (better late convergence) comes back on after
+// MASK_OFF_UPDATES updates without a move.
+const MASK_OFF_UPDATES = 300;
+let load = null, pendingLoad = false, encoded = 0, maskOffAt = -1;
 
 const TS = { qs: null, res: null, free: [] };
 // an empty compute pass that only writes a timestamp (start or end of the frame's GPU work)
@@ -87,10 +94,15 @@ async function startScene(key) {
   const sc = SCENES[key];
   msg.textContent = 'Setting up the scene…'; msg.style.display = 'grid';
   await new Promise(r => setTimeout(r, 0));
-  solver.setParams({ gamma: gammaOf(sc.detail) });
+  solver.setParams({ gamma: gammaOf(sc.detail), sdsMask: true });
   solver.setScene({ supports: sc.supports.map(s => ({ ...s, fix: 'xyz' })) });
-  solver.setPatchLoad(sc.load);
+  load = { ...sc.load }; pendingLoad = false;
+  solver.setPatchLoad(load);
   await solver.init();
+  // compile both design-step variants now, so the first load move does not stall a frame
+  solver.setParams({ sdsMask: false }); solver.phasesMM();
+  solver.setParams({ sdsMask: true }); solver.phasesMM();
+  encoded = 0; maskOffAt = -1;
   Object.assign(cam, sc.cam);
   updates = 0; stats = null; startT = performance.now();
   acc = 0;
@@ -104,6 +116,7 @@ function resize() {
   const r = stage.getBoundingClientRect(), dpr = Math.min(devicePixelRatio || 1, 2);
   let W = Math.max(64, Math.round(r.width * dpr)), H = Math.max(36, Math.round(r.height * dpr));
   const s = Math.min(1, 1920 / W, 1080 / H); W = Math.round(W * s); H = Math.round(H * s);
+  overlay.width = Math.round(r.width * dpr); overlay.height = Math.round(r.height * dpr);
   if (R && R.W === W && R.H === H) return;
   canvas.width = W; canvas.height = H;
   const old = R;
@@ -127,7 +140,13 @@ function loop(t) {
   rafCount++;
   const dtw = Math.min(0.1, (t - lastT) / 1000); lastT = t;
   if (autoOrbit) { cam.az += 0.12 * dtw; viewDirty = true; }
+  drawGizmo();
   if (busy || !R || inflight >= 2) return;
+  if (pendingLoad) {
+    solver.setPatchLoad(load);
+    if (solver.o.sdsMask) solver.setParams({ sdsMask: false });
+    maskOffAt = encoded; pendingLoad = false; viewDirty = true;
+  } else if (!solver.o.sdsMask && !drag?.axis && encoded - maskOffAt > MASK_OFF_UPDATES) solver.setParams({ sdsMask: true });
   if (!running && !viewDirty) return;
   let kUsed = 0;
   if (running) { acc += kf; kUsed = Math.floor(acc); acc -= kUsed; }
@@ -136,8 +155,8 @@ function loop(t) {
   const tsBuf = running && TS.qs ? TS.free.pop() : null;
   if (tsBuf) stamp(enc, 0);
   for (let k = 0; k < kUsed; k++) solver.encodeStep(enc);
-  const sc = SCENES[sceneKey];
-  R.setView(cam, sc.load, sc.supports);
+  encoded += kUsed;
+  R.setView(cam, load, SCENES[sceneKey].supports);
   // the volume (display blur, gradient, bricks) is rebuilt only when phi changed; camera-only frames just march
   const volume = kUsed > 0 || R.needVolume !== false;
   if (READBACK) {
@@ -205,20 +224,135 @@ function showStatus() {
     `update ${updates}`];
   if (stats && isFinite(stats.volFrac)) parts.push(`${(100 * stats.volFrac).toFixed(1)}% material`);
   $('status').textContent = parts.join(' · ');
-  window.__demo = { fps, rafRate, budget, kf, cEst, rEst, encEma, updRate, updates, stats, sceneKey, NX, NY, NZ, elapsed: (performance.now() - startT) / 1000 };
+  window.__demo = { sdsMask: solver.o.sdsMask, load, fps, rafRate, budget, kf, cEst, rEst, encEma, updRate, updates, stats, sceneKey, NX, NY, NZ, elapsed: (performance.now() - startT) / 1000 };
 }
 
-// ---- camera interaction
-canvas.addEventListener('pointerdown', e => { autoOrbit = false; canvas.setPointerCapture(e.pointerId); canvas.classList.add('dragging'); canvas._p = [e.clientX, e.clientY]; });
-canvas.addEventListener('pointermove', e => {
-  if (!canvas.hasPointerCapture(e.pointerId)) return;
-  const [x0, y0] = canvas._p; canvas._p = [e.clientX, e.clientY];
-  const s = 3.2 / stage.getBoundingClientRect().width;
-  cam.az -= (e.clientX - x0) * s; cam.el = Math.min(1.45, Math.max(-0.3, cam.el + (e.clientY - y0) * s));
-  viewDirty = true;
+// ---- camera basis (as in VolumeRendererFast.setView) and projection to CSS pixels of the stage
+const Lx = NX / NY, Lz = NZ / NY;
+const sub = (a, b) => a.map((v, i) => v - b[i]), add = (a, b) => a.map((v, i) => v + b[i]), mul = (a, s) => a.map(v => v * s);
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2], nrm = a => mul(a, 1 / Math.hypot(...a));
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+function camBasis() {
+  const tgt = cam.target || [Lx / 2, 0.45, Lz / 2], c = Math.cos(cam.el);
+  const eye = [tgt[0] + cam.dist * c * Math.sin(cam.az), tgt[1] + cam.dist * Math.sin(cam.el), tgt[2] + cam.dist * c * Math.cos(cam.az)];
+  const fw = nrm(sub(tgt, eye)), rt = nrm(cross(fw, [0, 1, 0])), up = cross(rt, fw);
+  const r = stage.getBoundingClientRect();
+  return { eye, fw, rt, up, t: Math.tan(cam.fov * Math.PI / 360), W: r.width, H: r.height };
+}
+function project(B, p) {
+  const q = sub(p, B.eye), z = dot(q, B.fw);
+  if (z < 1e-3) return null;
+  return [(dot(q, B.rt) / (z * B.t * B.W / B.H) + 1) / 2 * B.W, (1 - dot(q, B.up) / (z * B.t)) / 2 * B.H];
+}
+const rayDir = (B, x, y) => add(B.fw, add(mul(B.rt, (x / B.W * 2 - 1) * B.t * B.W / B.H), mul(B.up, (1 - y / B.H * 2) * B.t)));
+const loadPoint = () => [load.cx * Lx, load.cy, load.cz * Lz];
+
+// ---- load gizmo: three axis arrows (drag along x, y, z) and a center handle (drag in the view plane)
+const AXES = [{ axis: 'x', d: [1, 0, 0], color: '#d0453c' }, { axis: 'y', d: [0, 1, 0], color: '#3a9a4a' }, { axis: 'z', d: [0, 0, 1], color: '#2a78d6' }];
+const GZ = { len: 78, head: 12, center: 8 };
+let drag = null, hover = null, gizmoUsed = false;
+function gizmoGeom() {
+  if (!load) return null;
+  const B = camBasis(), p = loadPoint(), c = project(B, p);
+  if (!c) return null;
+  const axes = AXES.map(a => {
+    const q = project(B, add(p, mul(a.d, 0.05)));
+    if (!q) return { ...a, vis: 0 };
+    const v = [(q[0] - c[0]) / 0.05, (q[1] - c[1]) / 0.05], L = Math.hypot(...v); // pixels per domain unit along the axis
+    const vis = Math.min(1, L / 120); // axes pointing at the viewer fade out
+    return { ...a, v, L, u: [v[0] / L, v[1] / L], vis, tip: [c[0] + v[0] / L * GZ.len, c[1] + v[1] / L * GZ.len] };
+  });
+  return { B, p, c, axes };
+}
+function hitGizmo(x, y) {
+  const G = gizmoGeom();
+  if (!G) return null;
+  if (Math.hypot(x - G.c[0], y - G.c[1]) <= GZ.center + 4) return { axis: 'free', G };
+  let best = null, bd = 9;
+  for (const a of G.axes) {
+    if (a.vis < 0.3) continue;
+    const dx = a.tip[0] - G.c[0], dy = a.tip[1] - G.c[1], tt = Math.max(0, Math.min(1, ((x - G.c[0]) * dx + (y - G.c[1]) * dy) / (dx * dx + dy * dy)));
+    const dd = Math.hypot(x - G.c[0] - tt * dx, y - G.c[1] - tt * dy);
+    if (dd < bd && tt > 0.15) { bd = dd; best = { axis: a.axis, a, G }; }
+  }
+  return best;
+}
+function drawGizmo() {
+  const dpr = overlay.width / Math.max(1, stage.getBoundingClientRect().width), g = overlay.getContext('2d');
+  g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, overlay.width, overlay.height);
+  if (busy) return;
+  const G = gizmoGeom();
+  if (!G) return;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const active = drag?.axis ?? hover;
+  g.lineCap = 'round';
+  for (const a of [...G.axes].sort((p, q) => p.vis - q.vis)) {
+    if (a.vis <= 0.05) continue;
+    const on = active === a.axis;
+    g.globalAlpha = a.vis; g.strokeStyle = g.fillStyle = a.color; g.lineWidth = on ? 4 : 2.5;
+    const [ux, uy] = a.u, base = [a.tip[0] - ux * GZ.head, a.tip[1] - uy * GZ.head];
+    const w = on ? 7.5 : 6, shaft = () => { g.beginPath(); g.moveTo(G.c[0] + ux * (GZ.center + 2), G.c[1] + uy * (GZ.center + 2)); g.lineTo(base[0], base[1]); };
+    const head = () => { g.beginPath(); g.moveTo(a.tip[0], a.tip[1]); g.lineTo(base[0] - uy * w, base[1] + ux * w); g.lineTo(base[0] + uy * w, base[1] - ux * w); g.closePath(); };
+    // white outline first so the handles stay readable over the red load arrows and the gray structure
+    g.strokeStyle = 'rgba(255,255,255,0.9)'; g.lineWidth = (on ? 4 : 3) + 3; shaft(); g.stroke(); g.lineJoin = 'round'; head(); g.stroke();
+    g.strokeStyle = g.fillStyle = a.color; g.lineWidth = on ? 4 : 3; shaft(); g.stroke(); head(); g.fill();
+    g.font = '600 11px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(a.axis, a.tip[0] + ux * 10, a.tip[1] + uy * 10);
+  }
+  g.globalAlpha = 1;
+  g.beginPath(); g.arc(G.c[0], G.c[1], GZ.center + (active === 'free' ? 2 : 0), 0, 2 * Math.PI);
+  g.fillStyle = active === 'free' ? '#ffffff' : 'rgba(255,255,255,0.92)'; g.fill();
+  g.lineWidth = 2; g.strokeStyle = '#1d1d1f'; g.stroke();
+  if (!gizmoUsed) { // first-visit hint
+    const text = 'Drag to move the load', x = G.c[0], y = G.c[1] + GZ.center + 26;
+    g.font = '600 13px system-ui, sans-serif'; const tw = g.measureText(text).width;
+    g.fillStyle = '#1d1d1f'; g.beginPath(); g.roundRect(x - tw / 2 - 10, y - 13, tw + 20, 26, 6); g.fill();
+    g.fillStyle = '#ffffff'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, x, y);
+  }
+}
+function moveLoadTo(p) {
+  load.cx = Math.min(1, Math.max(0.03, p[0] / Lx));
+  load.cy = Math.min(1, Math.max(0.02, p[1]));
+  load.cz = Math.min(1, Math.max(0, p[2] / Lz));
+  pendingLoad = true; viewDirty = true;
+}
+const localXY = e => { const r = overlay.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+
+// ---- pointer: gizmo handles move the load, anything else orbits; wheel zooms
+overlay.addEventListener('pointerdown', e => {
+  autoOrbit = false;
+  overlay.setPointerCapture(e.pointerId);
+  const [x, y] = localXY(e), h = busy ? null : hitGizmo(x, y);
+  if (h) {
+    gizmoUsed = true;
+    drag = { axis: h.axis, p0: h.G.p, m0: [x, y], v: h.a?.v, d: h.a?.d };
+  } else { drag = { orbit: true, last: [e.clientX, e.clientY] }; overlay.classList.add('dragging'); }
 });
-canvas.addEventListener('pointerup', e => { canvas.releasePointerCapture(e.pointerId); canvas.classList.remove('dragging'); });
-canvas.addEventListener('wheel', e => { e.preventDefault(); cam.dist = Math.min(8, Math.max(1.4, cam.dist * Math.exp(e.deltaY * 0.001))); viewDirty = true; }, { passive: false });
+overlay.addEventListener('pointermove', e => {
+  const [x, y] = localXY(e);
+  if (!overlay.hasPointerCapture(e.pointerId) || !drag) {
+    const h = busy ? null : hitGizmo(x, y);
+    hover = h?.axis ?? null;
+    overlay.style.cursor = hover ? (hover === 'free' ? 'move' : 'pointer') : '';
+    return;
+  }
+  if (drag.orbit) {
+    const [x0, y0] = drag.last; drag.last = [e.clientX, e.clientY];
+    const s = 3.2 / stage.getBoundingClientRect().width;
+    cam.az -= (e.clientX - x0) * s; cam.el = Math.min(1.45, Math.max(-0.3, cam.el + (e.clientY - y0) * s));
+    viewDirty = true;
+  } else if (drag.axis === 'free') { // stay in the plane through the start point, facing the camera
+    const B = camBasis(), dir = rayDir(B, x, y), tt = dot(sub(drag.p0, B.eye), B.fw) / dot(dir, B.fw);
+    moveLoadTo(add(B.eye, mul(dir, tt)));
+  } else { // along one axis: the mouse motion projected on the axis' screen direction
+    const s = ((x - drag.m0[0]) * drag.v[0] + (y - drag.m0[1]) * drag.v[1]) / (drag.v[0] ** 2 + drag.v[1] ** 2);
+    moveLoadTo(add(drag.p0, mul(drag.d, s)));
+  }
+});
+const endDrag = e => { if (overlay.hasPointerCapture(e.pointerId)) overlay.releasePointerCapture(e.pointerId); overlay.classList.remove('dragging'); drag = null; };
+overlay.addEventListener('pointerup', endDrag);
+overlay.addEventListener('pointercancel', endDrag);
+overlay.addEventListener('wheel', e => { e.preventDefault(); cam.dist = Math.min(8, Math.max(1.4, cam.dist * Math.exp(e.deltaY * 0.001))); viewDirty = true; }, { passive: false });
 
 $('toggle').addEventListener('click', () => {
   running = !running;
@@ -232,3 +366,5 @@ sceneSel.addEventListener('change', () => {
   if (!busy) startScene(sceneSel.value).catch(e => fail('Error: ' + e.message));
 });
 init().catch(e => { console.error(e); fail('Error: ' + e.message); });
+// for automated tests: the gizmo's screen geometry in CSS pixels of the stage
+window.__gizmo = () => { const G = gizmoGeom(); return G && { c: G.c, tips: Object.fromEntries(G.axes.map(a => [a.axis, a.tip])) }; };

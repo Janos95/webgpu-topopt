@@ -19,8 +19,9 @@
   main { max-width: 1240px; margin: 0 auto; padding: 20px 16px 32px; }
   h1 { font-size: 18px; font-weight: 600; margin: 0 0 14px; }
   .stage { position: relative; width: 100%; aspect-ratio: 16 / 9; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: #f4f4f2; touch-action: none; }
-  .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
-  .stage canvas.dragging { cursor: grabbing; }
+  .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #overlay { cursor: grab; }
+  #overlay.dragging { cursor: grabbing; }
   .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin-top: 14px; }
   button { font: inherit; font-weight: 600; padding: 7px 18px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-ink); cursor: pointer; min-width: 96px; }
   button.paused, button.secondary { background: transparent; color: var(--accent); }
@@ -40,6 +41,7 @@
   <h1>Realtime 3D topology optimization</h1>
   <div class="stage" id="stage">
     <canvas id="gpu"></canvas>
+    <canvas id="overlay"></canvas>
     <div class="msg" id="msg">Starting WebGPU…</div>
   </div>
   <div class="controls">
@@ -50,7 +52,7 @@
     <span class="status" id="status"></span>
   </div>
   <div class="note">
-    <p>Drag to orbit, scroll to zoom. Each frame shows the optimizer's current design, drawn directly as a volume (lightly smoothed for display, never thresholded or cleaned up).</p>
+    <p>Drag the load's handles to move it (the arrows move it along one axis, the center dot in the view plane). Drag anywhere else to orbit, scroll to zoom. Each frame shows the optimizer's current design, drawn directly as a volume (lightly smoothed for display, never thresholded or cleaned up).</p>
     <p>The solver is the 3D version of the <a href="./">2D demo</a>: one multigrid-preconditioned CG step for the elasticity state per update, then a majorize&ndash;minimize design step on an upper bound that needs no extra solve. The page runs as many updates per frame as fit in about 12&nbsp;ms of GPU time. The 512×256×256 grid (34 million elements, 100 million unknowns) needs a desktop GPU with several GB of memory.</p>
     <p><a href="https://github.com/Janos95/webgpu-topopt">Source</a></p>
   </div>
