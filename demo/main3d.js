@@ -58,10 +58,12 @@ let autoOrbit = qs.get('orbit') === '1', lastT = performance.now();
 // load: moved with the gizmo. After a move the design step runs without the active-set mask for a while: with
 // E(phi) = Emin + phi^3 empty cells have zero compliance gradient, so the masked step cannot grow material toward a
 // load that now sits in empty space; the unmasked (blurred) step can. Steps are still accepted only when they lower
-// the surrogate, so the iteration stays monotone. The mask (better late convergence) comes back on after
-// MASK_OFF_UPDATES updates without a move.
-const MASK_OFF_UPDATES = 300;
-let load = null, pendingLoad = false, encoded = 0, maskOffAt = -1;
+// the surrogate, so the iteration stays monotone. The mask (better late convergence) comes back on once the
+// objective has stalled: less than STALL_REL relative improvement over the last STALL_UPD updates (at least
+// MIN_OFF_UPDATES after the last move). A fixed 300 updates was too short at 512x256x256: the design was still
+// moving and then crawled (profiled in scratch/me/loadmove).
+const STALL_UPD = 100, STALL_REL = 0.005, MIN_OFF_UPDATES = 150;
+let load = null, pendingLoad = false, encoded = 0, maskOffAt = -1, jHist = [];
 
 const TS = { qs: null, res: null, free: [] };
 // an empty compute pass that only writes a timestamp (start or end of the frame's GPU work)
@@ -94,7 +96,9 @@ async function init() {
   msg.textContent = `Allocating the ${NX}×${NY}×${NZ} grid…`;
   await new Promise(r => setTimeout(r, 0));
   if (!EXPLICIT_N) { device.pushErrorScope('out-of-memory'); device.pushErrorScope('validation'); }
-  solver = new TopOpt3DFast(device, NX, NY, NZ, { volPenalty: 20, eps: 1, gamma: gammaOf(SCENES[sceneKey].detail) });
+  // adaptiveState 2: a second state step in updates where the design is waiting for the state (gate closed); after a
+  // load move this halves the updates the design needs to follow (profiled in scratch/me/loadmove)
+  solver = new TopOpt3DFast(device, NX, NY, NZ, { volPenalty: 20, eps: 1, adaptiveState: 2, gamma: gammaOf(SCENES[sceneKey].detail) });
   resize();
   new ResizeObserver(() => { clearTimeout(resize.t); resize.t = setTimeout(resize, 150); }).observe(stage);
   await startScene(sceneKey);
@@ -123,7 +127,7 @@ async function startScene(key) {
   // compile both design-step variants now, so the first load move does not stall a frame
   solver.setParams({ sdsMask: false }); solver.phasesMM();
   solver.setParams({ sdsMask: true }); solver.phasesMM();
-  encoded = 0; maskOffAt = -1;
+  encoded = 0; maskOffAt = -1; jHist = [];
   Object.assign(cam, sc.cam);
   updates = 0; stats = null; startT = performance.now();
   acc = 0;
@@ -169,8 +173,8 @@ function loop(t) {
   if (pendingLoad) {
     solver.setPatchLoad(load);
     if (solver.o.sdsMask) solver.setParams({ sdsMask: false });
-    maskOffAt = encoded; pendingLoad = false; viewDirty = true;
-  } else if (!solver.o.sdsMask && !drag?.axis && encoded - maskOffAt > MASK_OFF_UPDATES) solver.setParams({ sdsMask: true });
+    maskOffAt = encoded; jHist = []; pendingLoad = false; viewDirty = true;
+  } else if (!solver.o.sdsMask && !drag?.axis && encoded - maskOffAt > MIN_OFF_UPDATES && stalled()) solver.setParams({ sdsMask: true });
   if (!running && !viewDirty) return;
   let kUsed = 0;
   if (running) { acc += kf; kUsed = Math.floor(acc); acc -= kUsed; }
@@ -238,9 +242,20 @@ async function readStats() {
   await statsBuf.mapAsync(GPUMapMode.READ);
   const S = new Float32Array(statsBuf.getMappedRange().slice(0));
   statsBuf.unmap();
-  if (!busy) stats = solver.objFromS(S);
+  if (!busy) {
+    stats = solver.objFromS(S);
+    if (isFinite(stats.J) && stats.J > 0) { jHist.push({ u: updates, J: stats.J }); if (jHist.length > 64) jHist.shift(); }
+  }
   statsBusy = false;
   showStatus();
+}
+// objective stalled: the newest J sample improved by less than STALL_REL on the newest sample >= STALL_UPD updates older
+function stalled() {
+  if (jHist.length < 2) return false;
+  const now = jHist[jHist.length - 1];
+  let old = null;
+  for (let i = jHist.length - 2; i >= 0; i--) if (now.u - jHist[i].u >= STALL_UPD) { old = jHist[i]; break; }
+  return old !== null && (old.J - now.J) / now.J < STALL_REL;
 }
 function showStatus() {
   if (!solver) return;
@@ -249,7 +264,7 @@ function showStatus() {
   if (stats && isFinite(stats.volFrac)) parts.push(`${(100 * stats.volFrac).toFixed(1)}% material`);
   if (qs.get('fb') === '1') parts.push('512×256×256 did not fit on this GPU');
   $('status').textContent = parts.join(' · ');
-  window.__demo = { sdsMask: solver.o.sdsMask, load, fps, rafRate, budget, kf, cEst, rEst, encEma, updRate, updates, stats, sceneKey, NX, NY, NZ, elapsed: (performance.now() - startT) / 1000 };
+  window.__demo = { sdsMask: solver.o.sdsMask, jHist: jHist.length, load, fps, rafRate, budget, kf, cEst, rEst, encEma, updRate, updates, stats, sceneKey, NX, NY, NZ, elapsed: (performance.now() - startT) / 1000 };
 }
 
 // ---- camera basis (as in VolumeRendererFast.setView) and projection to CSS pixels of the stage
