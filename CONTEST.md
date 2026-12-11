@@ -11,6 +11,7 @@ Measured on the local RTX 4070 Ti SUPER at 512x256x256, baseline = 2beff76 with 
 | ms/update during the scripted drags | 27.6 -> 4.6 | 26.0 -> 4.3 | 27.4 -> 4.5 | 29.8 -> 4.8 |
 | ms/update in quiet phases | 10.6 -> 5.2 | 12.2 -> 6.4 | 12.8 -> 10.3 | 13.9 -> 10.3 |
 | settled J (150 more state updates) | 5.6781 -> 5.6507 | 4.7114 -> 4.6940 | 4.4168 -> 4.3161 | 4.5079 -> 4.4985 |
+| time to the same objective of the design: opening; after a move (see below) | x5 (J column) | x5 (J column) | x1.8 to 2.7; x4.1 | x1.5; x6.8 |
 | page, headless Chromium: updates/s on the full grid | | 24 -> 74 to 118 | | 24 -> 56 to 74 |
 | page: frames/s | | 24 to 27 -> 60 | | 24 to 31 -> 60 |
 | page, during a 2 s drag of the load: frames/s; updates/s | | 18 to 28 -> 58 to 62; 13 to 25 -> 143 to 356 | | |
@@ -213,15 +214,46 @@ J at equal accumulated GPU time, baseline / entry (c: the value is the coarse gr
 
 Geometric means of baseline / entry: 22.3 as the scoring is written (baseline's time of the update against the
 entry's first crossing, 24 checkpoints); 6.3 with the first crossing for both; 6.3 with "J stays below the target
-from then on" for both (17 checkpoints where that happens for the baseline; the entry misses one of them). The small
-times after the moves are crossings on the coarse grid during or right after the drag.
+from then on" for both (17 checkpoints where that happens for the baseline; the entry misses one of them: the
+deck's J(348), see below). The small times after the moves are crossings on the coarse grid during or right after
+the drag.
 
-The weakest point is the deck's opening. The entry is on the baseline's plateau from about 1.1 s on (the baseline
-reaches its update 200 after 2.25 s and 348 after 4.04 s), but its J estimate swings between 4.304 and 4.311 around
-the baseline's flat 4.3080: 4.3063 at update 348, 4.3085 at the dense refresh that follows. The J of a state with an
-energy error underestimates the objective by that error, and the entry lets the design move in sparse updates up to
-the gate's tolerance (1% of the compliance), where 2beff76 went dense above a quarter of it; on the deck the state's
-error stays between 20% and 100% of the tolerance. The settled J in the tables is from a converged dense state.
+### The objective of the design itself, at equal GPU time
+
+Because of these effects I also measured what the scoring is after directly: the session is stopped at update U,
+the design frozen, and the state converged with 150 state-only updates (`--updates U --settle 150`; baseline scheme
+through `--baseline`, which reproduces the 2beff76 binary's trajectory). One round each; GPU time from the tsv files
+of the three-round runs.
+
+| | baseline: J of the design (GPU time) | entry: J of the design (GPU time) |
+| --- | --- | --- |
+| base, end of the opening (update 348) | 5.6504 (3.2 s) | 5.6188 (1.35 s) |
+| corners, end of the opening (348) | 4.6880 (3.7 s) | 4.6699 (1.68 s) |
+| deck, opening | 4.3247 (2.25 s, update 200); 4.3187 (2.86 s); 4.3120 (3.46 s); 4.3104 (3.76 s); 4.3093 (4.04 s, update 348) | 4.3368 (0.71 s); 4.3295 (0.88 s); 4.3197 (1.03 s); 4.3131 (1.61 s); 4.3107 (2.09 s, update 348) |
+| deck, after the pad drag (time from its end) | 6.7474 (1.66 s, +60 updates); 4.5790 (3.08 s, +120) | 4.6123 (0.56 s); 4.5247 (0.75 s); 4.4537 (1.00 s); 4.4043 (1.65 s); 4.3843 (2.11 s) |
+| footbridge, opening | 4.0876 (0.78 s); 4.0703 (1.16 s); 4.0646 (1.45 s); 4.0629 (1.77 s); 4.0624 (2.09 s, update 200); 4.0612 (2.45 s, update 228) | 4.0955 (0.70 s); 4.0698 (0.80 s); 4.0656 (0.93 s, update 228) |
+| footbridge, after the box push (time from its end) | 4.7136 (1.80 s, +60); 4.6019 (3.00 s, +120) | 4.5675 (0.44 s); 4.5491 (0.55 s); 4.5362 (0.78 s); 4.5139 (1.43 s) |
+
+Read as time to the same objective: after a move the entry has a better design than the baseline's at +120 updates
+after 0.75 s instead of 3.08 s on the deck (x4.1) and after 0.44 s instead of 3.00 s on the footbridge (x6.8). On the
+openings of base and corners the entry is far below the baseline's J(348) at update 348, in 40% of the time. The
+openings of deck and footbridge are the weak points: on the deck the entry reaches a given J in 1.8 to 2.7 times
+less time and ends the opening 0.03% above the baseline's J(348) (2.09 s against 4.04 s); on the footbridge the
+factor is 1.5, and the entry does not get below the baseline's J(228) = 4.0612 before the first drag starts at
+update 230 (it is at 4.0656 there, after 0.93 s; with only 28 full-grid updates between its hand-back and that
+drag). A coarse opening of 120 updates instead of 200 would be better for the footbridge (4.0572 at update 228
+after 1.55 s) and worse for base and corners (5.6415 and 4.6871 at update 348 instead of 5.6188 and 4.6699): the
+coarse grid keeps finding better layouts there until update 200. I kept one length for all scenes.
+
+Two more things about the J column of the trace:
+- The J of a state with an energy error underestimates the objective by that error. The entry lets the design move
+  in sparse updates up to the gate's tolerance (1% of the compliance), where 2beff76 went dense above a quarter of
+  it, so its J column swings more: on the deck's plateau between 4.304 and 4.311 around the baseline's flat 4.308.
+- In sparse updates the measured error r.z sometimes jumps to 10 to 200 times the tolerance for one update (6 of
+  388 full-grid updates on the deck, 7 of 312 on the footbridge, none on base and corners), while |r|^2 and the
+  compliance stay as they were: z over-estimates (p.Kp / r.z is 90 there instead of 2 to 8). The gate closes for
+  that update and a dense one follows, which costs about 45 ms each time. I did not find the cause; it appears with
+  `sparseStay` and (rarely) after skipped state steps, not with the 2beff76 scheme.
 
 ### The page (estimated from headless Chromium; a browser window was not measured)
 
