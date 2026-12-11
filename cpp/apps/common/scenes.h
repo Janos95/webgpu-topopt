@@ -76,7 +76,10 @@ struct DemoOptions {
   bool takeoverScale = true;  // and its start displacement scaled to its energy minimum (SolverParams::takeoverScale)
   double coarseVoidStrip = 4; // the void beside a ribbon on the coarse grid, in its cells (SolverParams::coarseVoidStrip)
   bool deferShow = true;      // the frontends call Solver::encodeShow once per frame (SolverParams::deferShow)
-  bool coarseShowLinear = false;  // the coarse grid's design is shown as blocks of 2x2x2 cells (SolverParams::coarseShowLinear)
+  // While a coarse grid runs, the picture is its design interpolated linearly between the coarse cell centres
+  // (SolverParams::coarseShowLinear; the owner's decision of 2026-12-11: that is an honest display of the coarse
+  // iterate). false: every coarse cell as its eight cells, which looks ribbed (the page: ?coarseview=blocks).
+  bool coarseShowLinear = true;
   // Sparse updates (SolverParams::sparsePeriod, sparseRebuild, sparseCalm). Large moves of the design happen on the
   // coarse grid now, so the full grid's sparse updates can be used more freely than the library's defaults do: a
   // dense update every 16th, the active set rebuilt after every 4th sparse update, and sparse whenever the gate is open.

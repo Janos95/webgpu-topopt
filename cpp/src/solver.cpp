@@ -43,6 +43,9 @@ constexpr uint32_t IND_DESIGN = 0, IND_DOBJ = 1, IND_STATE2 = 2;
 constexpr uint32_t IND_DENSE = 3, IND_SPARSE = 4, IND_SYNC = 5;
 constexpr uint32_t IND_STEP_DENSE = 7, IND_STEP_SPARSE = 8;  // line search and design step on the whole grid / the active tiles
 constexpr uint32_t IND_ACT = 9;  // the rebuild of the active set after a design step
+// the coarse levels' stiffness and the coarsest factorization in the sparse solver: at the start of the first update
+// with a state step after a design step (shaders/solver/spmode.wgsl), not after every design step
+constexpr uint32_t IND_HIER = 12;
 // the smoothing passes after the first: their axes, and how far (in cells) from the active design tiles the design
 // step depends on their output (shaders/solver/blurmask.wgsl)
 constexpr int BLUR_AXIS[5] = {1, 2, 0, 1, 2};
@@ -245,6 +248,8 @@ struct Solver::Impl {
   struct Patch { uint32_t ix0, ix1, iy, iz0, iz1; };
   std::optional<Patch> patch;
   std::optional<Box> padBox, padPrev;
+  // the sparse solver was switched off (setParams) while its coarse levels may still wait for their update
+  bool hierPending = false;
   bool padMovePending = false;
 
   // prescribed regions and the distributed ribbon load
@@ -998,7 +1003,7 @@ struct Solver::Impl {
     if (scan) out.push_back(named(opOf(pipe("brickscan", 0), {}, brickU, {{1, phi}, {2, Mb}}, wpr, nby, nbz), "brickscan @L0", phi.GetSize()));
     const uint32_t nwg = ceilDiv(words, 64), wx = std::min(nwg, 32768u);
     out.push_back(named(opOf(pipe("brickdil", 0), {}, brickU, {{1, Mb}, {2, Db}, {3, DUb}, {4, Dlast}}, wx, ceilDiv(nwg, wx), 1), "brickdil @L0"));
-    out.push_back(named(opOf(pipe("nodemask", 0), {}, brickU, {{1, lv.MASK}, {2, Db}, {3, MASKS}}, ceilDiv(lv.maskStride, 64), lv.nny, lv.nnz), "nodemask @L0",
+    out.push_back(named(opOf(pipe("nodemask", 0), {}, brickU, {{1, lv.MASK}, {2, Db}, {3, MASKS}}, ceilDiv(lv.maskStride, 64), ceilDiv(lv.nny, 16), lv.nnz), "nodemask @L0",
                         2 * MASKS.GetSize()));
     for (uint32_t l = 1; l < actMask.size(); l++) {
       const Level& cl = levels[l];
@@ -1345,8 +1350,8 @@ struct Solver::Impl {
   }
   // one pass of the wide separable smoothing along `axis`; fuseScale: also apply the trust-region scaling;
   // applyMask: zero the direction in masked cells
-  // skip: the variant for updates whose design step runs on the active design tiles; workgroups marked in that
-  // buffer return at once (see blurmask.wgsl)
+  // skip: the variant for the sparse solver; in updates whose design step runs on the active design tiles
+  // (S[210]) the workgroups marked in that buffer return at once (see blurmask.wgsl)
   Op opBlur1dWide(int axis, const wgpu::Buffer& X, const wgpu::Buffer& Y, bool fuseScale = false, bool applyMask = false, const wgpu::Buffer& skip = nullptr) {
     const int mode = applyMask && axis == 2 && !fuseScale ? maskMode() : 0;
     const auto gr = blurGroups(axis);
@@ -1356,7 +1361,7 @@ struct Solver::Impl {
     if (fuseScale) binds.emplace_back(3, phi);
     bindMask(mode, binds, extra);
     Flags flags{{"AXIS", std::to_string(axis)}, {"SCALE", b01(fuseScale)}, {"MASK", std::to_string(mode)}};
-    if (skip) { flags.emplace_back("TMASK", "1"); binds.emplace_back(9, skip); }
+    if (skip) { flags.emplace_back("TMASK", "1"); binds.emplace_back(9, skip); binds.emplace_back(10, S); }
     return op3D("blur", 0, flags, words, binds, gr[0], gr[1], gr[2], extra);
   }
   // the five smoothing passes after the first (which opGradBlurX has): y, z with the scaling, x, y, z with the mask
@@ -1784,6 +1789,7 @@ struct Solver::Impl {
       Ops& st = pr.state;
       modeCtrlAt = st.size();
       st.emplace_back();
+      for (const Op& op : hierarchyOps(true)) st.push_back(wrapInd(op, IND_HIER));
       const auto zeroPart = [&] { return wrapInd(opZero(PART_BIG, partBigEntries * 4), IND_SPARSE); };
       MatOpts ms = residJac0();
       ms.sparse = true;
@@ -1890,19 +1896,12 @@ struct Solver::Impl {
         d.push_back(vec("copy", phi, phiR, N));
         for (const Op& op : d) pr.design.push_back(wrapInd(op, IND_DESIGN));
       } else {
-        // The gradient and the first smoothing pass run on the whole grid (with the objective's sums); the other
-        // smoothing passes, the line search, the step and the copy of the new design either on the whole grid or
-        // where the tiles of the active set need them (outside it nothing moves).
+        // The gradient and the first smoothing pass run on the whole grid (with the objective's sums); the line
+        // search, the step and the copy of the new design either on the whole grid or on the tiles of the active set
+        // (outside it nothing moves), and the other smoothing passes accordingly (sparseBlurMask: where those tiles
+        // need them).
         for (const Op& op : d) pr.design.push_back(wrapInd(op, IND_DESIGN));
-        if (blurSkip[0]) {
-          const Ops whole = blurOps(false), tiled = blurOps(true);
-          for (size_t i = 0; i < whole.size(); i++) {
-            pr.design.push_back(wrapInd(whole[i], IND_STEP_DENSE));
-            pr.design.push_back(wrapInd(tiled[i], IND_STEP_SPARSE));
-          }
-        } else {
-          for (const Op& op : blurOps(false)) pr.design.push_back(wrapInd(op, IND_DESIGN));
-        }
+        for (const Op& op : blurOps(bool(blurSkip[0]))) pr.design.push_back(wrapInd(op, IND_DESIGN));
         Ops ev, evS, fin;
         opMmEvalSelect(ev, dY, sb, false, 1);
         opMmEvalSelect(evS, dY, sb, true, 1);
@@ -1920,7 +1919,7 @@ struct Solver::Impl {
         for (const Op& op : activityOps(true)) pr.design.push_back(wrapInd(op, IND_ACT));  // the design moved: the new active set
       }
     }
-    for (const Op& op : hierarchyOps(true)) pr.hier.push_back(wrapInd(op, IND_DESIGN));
+    if (!sp) for (const Op& op : hierarchyOps(true)) pr.hier.push_back(wrapInd(op, IND_DESIGN));
     // the table of dispatch sizes that the control kernels copy into the indirect buffer
     {
       std::vector<uint32_t> tbl;
@@ -1964,6 +1963,10 @@ struct Solver::Impl {
       activityDirty = true;
     }
     padMovePending = false; regionsPending = false;
+    if (hierPending) {
+      for (const Op& op : hierarchyOps(true)) ctrl.push_back(op);
+      hierPending = false;
+    }
     if (o.sparse && activityDirty) {  // the design, the load or the regions changed outside the design step
       ensureSparse();
       writeBrickUniform();
@@ -1974,7 +1977,7 @@ struct Solver::Impl {
   }
   void encodeControls(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
     if (coarsePhase) { coarse->encodeControls(enc, ts); return; }
-    if (phase != InitPhase::Ready || !(padMovePending || regionsPending || (o.sparse && activityDirty))) return;
+    if (phase != InitPhase::Ready || !(padMovePending || regionsPending || hierPending || (o.sparse && activityDirty))) return;
     encode(enc, {{"ctrl", controlOps()}}, ts);
   }
 
@@ -2034,7 +2037,7 @@ struct Solver::Impl {
         spans.push_back({phaseName, op.name, op.bytes, bool(op.indirect) || op.guarded});
       }
     };
-    if (padMovePending || regionsPending || (o.sparse && activityDirty)) run("ctrl", controlOps());
+    if (padMovePending || regionsPending || hierPending || (o.sparse && activityDirty)) run("ctrl", controlOps());
     const Program& pr = program(vIdx);
     run("state", pr.state); run("stats", pr.stats); run("design", pr.design); run("update", pr.hier);
     vIdx ^= 1;
@@ -2096,6 +2099,7 @@ void Solver::setParams(const SolverParams& p) {
   if (p.nu != s.o.nu || p.e0 != s.o.e0 || p.f16Krylov != s.o.f16Krylov)
     throw std::invalid_argument("topopt::Solver: nu, e0 and f16Krylov are fixed at construction");
   const bool padChanged = p.loadPad != s.o.loadPad;
+  if (s.o.sparse && !p.sparse) s.hierPending = true;
   s.o = p;
   s.progs.clear();
   if (padChanged) s.updateLoadPad();

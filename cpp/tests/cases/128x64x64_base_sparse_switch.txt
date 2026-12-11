@@ -1,0 +1,19 @@
+grid 128 64 64
+param sparse 1
+param sparseMaxActive 1
+param stateEvery 3
+param stateSkipTol 0.6
+param sparseStay 4
+param gamma 0.35
+param loadPad 0
+param f16Krylov 1
+support 0 0 0 0 1 1
+load 0.92 0.5 0.5 0.06 -1 1
+init
+steps 150
+hash sparse_end
+param sparse 0
+steps 1
+hash dense1
+steps 3
+hash dense4

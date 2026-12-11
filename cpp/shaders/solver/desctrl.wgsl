@@ -10,7 +10,7 @@ struct CtrlU {
 @group(0) @binding(2) var<storage, read> TBL: array<vec4u>;
 @group(0) @binding(3) var<storage, read_write> IND: array<vec4u>;
 #if SPARSE
-@group(0) @binding(4) var<storage, read> COUNTS: array<u32>;
+@group(0) @binding(4) var<storage, read_write> COUNTS: array<u32>;
 #endif
 var<workgroup> wMask: u32;
 
@@ -54,6 +54,8 @@ fn main(@builtin(local_invocation_index) lid: u32) {
       if (!runDes) { S[P.sPrevOpen] = 1.0; }
     }
     if (rebuild) { m |= 1u << 9u; }
+    // the coarse levels follow the new design at the start of the next update that takes a state step (spmode)
+    if (runDes) { COUNTS[8] = 1u; }
 #endif
     wMask = m;
   }

@@ -5,6 +5,8 @@
 //   topopt_record [--n 256] [--size 1920x1080] [--frames 950] [--timing-runs 2] [--out footbridge.mp4]
 //                 [--ffmpeg PATH] [--label TEXT] [--per-update-only] [--stills] [--frame-hashes FILE]
 //                 [--sparse 0|1] [--coarse-start N] [--gate G]     solver options (default: the plain solver)
+//                 [--coarse-view linear|blocks]    what a coarse start shows: its design interpolated to the display
+//                                                  grid (default, as on the page) or every coarse cell as eight cells
 //
 // Every recorded frame is one frame of the interactive loop: controls (if they moved), one optimizer update, and
 // the studio render at full resolution, timed with GPU timestamp queries (start, after controls, after the update,
@@ -38,7 +40,7 @@ struct Args {
   uint32_t n = 256, W = 1920, H = 1080;
   int frames = 950, timingRuns = 0;
   std::string out = "footbridge.mp4", ffmpeg = "ffmpeg", label;
-  bool perUpdateOnly = false, stills = false, sparse = false;
+  bool perUpdateOnly = false, stills = false, sparse = false, coarseLinear = true;
   int coarseStart = 0;
   double gate = -1;
   std::string frameHashes;  // write a fingerprint of every composited frame here instead of encoding a video
@@ -160,9 +162,10 @@ int main(int argc, char** argv) {
     else if (k == "--stills") a.stills = true;
     else if (k == "--sparse") a.sparse = std::atoi(next()) != 0;
     else if (k == "--coarse-start") a.coarseStart = std::atoi(next());
+    else if (k == "--coarse-view") a.coarseLinear = std::string(next()) != "blocks";
     else if (k == "--gate") a.gate = std::atof(next());
     else if (k == "--frame-hashes") a.frameHashes = next();
-    else { std::fprintf(stderr, "usage: topopt_record [--n N] [--size WxH] [--frames F] [--timing-runs R] [--out FILE.mp4] [--ffmpeg PATH] [--label TEXT] [--per-update-only] [--stills] [--frame-hashes FILE]\n"); return 2; }
+    else { std::fprintf(stderr, "usage: topopt_record [--n N] [--size WxH] [--frames F] [--timing-runs R] [--out FILE.mp4] [--ffmpeg PATH] [--label TEXT] [--per-update-only] [--stills] [--frame-hashes FILE] [--sparse 0|1] [--coarse-start N] [--gate G] [--coarse-view linear|blocks]\n"); return 2; }
   }
   try {
     const topopt::Grid grid{2 * a.n, a.n, a.n};
@@ -177,7 +180,7 @@ int main(int argc, char** argv) {
     // the footbridge uses f32 work vectors in the state solver (thin loaded plates stall the f16 iteration)
     topopt::SolverParams params;
     params.volPenalty = cfg.volPenalty; params.gamma = cfg.gamma; params.f16Krylov = false;
-    params.sparse = a.sparse; params.coarseStart = a.coarseStart;
+    params.sparse = a.sparse; params.coarseStart = a.coarseStart; params.coarseShowLinear = a.coarseLinear;
     if (a.gate > 0) params.gateEnergy = a.gate;
     topopt::Solver solver(gpu.device, grid, params);
     solver.setScene(cfg.supports);

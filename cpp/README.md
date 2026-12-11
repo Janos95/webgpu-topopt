@@ -125,10 +125,12 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   beside the ribbon: at 256x128x128 the footbridge grows an arch beside its deck when the clearance box is pushed
   under it, which the 512 grid, with a strip of three of its own cells, does not.) `voidMovesOnFullGrid` keeps
   moves that change void regions only on the full grid instead.
-- `coarseShowLinear`: what `phi()` holds while a coarse grid runs. By default every coarse cell appears as its eight
-  cells, which is the coarse iterate exactly but looks ribbed on the full display grid. With `coarseShowLinear` the
-  coarse design is interpolated trilinearly between the coarse cell centres instead (nothing is sharpened). Off in
-  the demos; the page takes `?coarseview=linear`.
+- `coarseShowLinear`: what `phi()` holds while a coarse grid runs. By the library's default every coarse cell appears
+  as its eight cells, which is the coarse iterate exactly but looks ribbed on the full display grid. With
+  `coarseShowLinear` the coarse design is interpolated trilinearly between the coarse cell centres instead (nothing
+  is sharpened). On in the demos and in the recorder (the owner's decision of 2026-12-11: an interpolated coarse
+  iterate is an honest display of it); the page takes `?coarseview=blocks` and the recorder `--coarse-view blocks`
+  for the blocks.
 - `deferShow`: while a coarse grid runs, `phi()` shows its design; by default a pass after every coarse update
   writes it there. With `deferShow` that pass is left to `Solver::encodeShow(encoder)`, which the frontends call once
   per frame before they draw.
@@ -165,9 +167,16 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   every workgroup that has no active design tile within the distance over which the step depends on that pass (the
   step reads the direction one cell beyond its tiles and every pass reaches 5 cells along its axis: 1 cell for the
   last pass, up to (6, 6, 11) cells for the second; kernel `blurmask` marks the workgroups when the active set is
-  rebuilt, `blur` with `TMASK` reads the marks). The design step gets the same values: the traces of the four demo sessions at
+  rebuilt, and `blur` with `TMASK` reads the marks in updates whose design step runs on the tiles). The design step gets the same values: the traces of the four demo sessions at
   512x256x256 are identical in every column but the time, and so are the final designs. Per sparse update this saves
   0.6 ms on the cantilever (19% of the tiles active) and about 0.2 ms on the other scenes.
+- In the sparse solver the coarse multigrid levels follow the design only when a state step needs them (no option).
+  The plain solver pools the stiffness of the levels 2 and up and factorizes the coarsest level after every design
+  step (0.35 ms at any grid size). With `stateEvery` an update may take no state step, and the design step after it
+  would redo that work; so a design step of the sparse solver only notes that the levels are out of date (`desctrl`,
+  word 8 of the tile counts), and the next update that takes a state step brings them up to date before it (`spmode`,
+  dispatch group 12). Every state step sees the same levels as before. `setParams` with `sparse = false` does a
+  pending update at once.
 - `guardedDispatch` (on by default, also in the library): the solver decides on the GPU which kernels of an update
   run (the design passes behind the energy gate, a second state step, the dense or the sparse variants) and how many
   tiles the sparse ones cover: control kernels write a table of dispatch sizes. Dispatching from that table with
@@ -348,7 +357,8 @@ load-pad drag, a spline drag and a clearance-box drag on the footbridge, regions
 work vectors; the same kinds of session with sparse updates and with a coarse-to-fine start; and three `_move`
 sessions with the demos' options: the opening at a quarter and half the resolution, a move of the load, the load pad
 and the footbridge's regions on the coarse grid, and the hand-back to the full grid; `128x64x64_base_sparse_noblurmask`
-is `128x64x64_base_sparse` without `sparseBlurMask` and has the same fingerprints) and the recorder's 950
+is `128x64x64_base_sparse` without `sparseBlurMask` and has the same fingerprints; `128x64x64_base_sparse_switch`
+switches the sparse solver off after updates without a state step) and the recorder's 950
 composited frames at 320x180, and compares hashes of the design, the scalar slots, the displacement and the frames
 with `tests/golden/`. The sessions without `sparse` and `coarseStart` are the ones that were bit-identical to the
 JavaScript solver; they pin the plain update, which the two options leave untouched. The fingerprints are exact, so they only hold on the

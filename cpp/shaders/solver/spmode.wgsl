@@ -14,7 +14,7 @@ struct ModeU {
 @group(0) @binding(1) var<storage, read_write> S: array<f32>;
 @group(0) @binding(2) var<storage, read> TBL: array<vec4u>;
 @group(0) @binding(3) var<storage, read_write> IND: array<vec4u>;
-@group(0) @binding(4) var<storage, read> COUNTS: array<u32>;
+@group(0) @binding(4) var<storage, read_write> COUNTS: array<u32>;
 var<workgroup> wMask: u32;
 
 @compute @workgroup_size(64)
@@ -69,6 +69,10 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     var m = select(1u << 3u, 1u << 4u, sparse);
     if (skip) { m = 1u << 11u; } else { m |= 1u << 10u; }
     if (!sparse && wantSync) { m |= 1u << 5u; }
+    // The coarse levels' stiffness and the coarsest level's factorization follow the design here (group 12), at the
+    // start of an update that takes a state step, when a design step has run since they were built (COUNTS[8], set by
+    // desctrl): the updates without a state step leave that work out.
+    if (!skip && COUNTS[8] != 0u) { m |= 1u << 12u; COUNTS[8] = 0u; }
     // The active set is rebuilt after this update's design step while the grid is still dense (to notice when the
     // void has formed), before a series of sparse updates, and after every `rebuild`-th sparse update of a series
     // (the set reaches two bricks beyond the material, and the design moves by a fraction of a cell per update);
@@ -82,7 +86,7 @@ fn main(@builtin(local_invocation_index) lid: u32) {
   for (var i = lid; i < P.nSlots; i += 64u) {
     let e = TBL[i];
     let grp = e.w & 255u;
-    if ((grp >= 3u && grp <= 5u) || grp == 10u || grp == 11u) {
+    if ((grp >= 3u && grp <= 5u) || (grp >= 10u && grp <= 12u)) {
       let en = ((mask >> grp) & 1u) != 0u;
       let slot = e.w >> 8u;
       var sz = e.xyz;

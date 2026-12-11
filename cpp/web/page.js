@@ -68,9 +68,9 @@ async function init() {
   // ?gate=G: the relative energy error of the state below which the design moves (default 1e-2)
   M._tp_set_options(qs.get('sparse') === '0' ? 0 : 1, qs.has('coarse') ? Math.max(0, +qs.get('coarse') || 0) : -1, Math.max(0, +qs.get('gate') || 0),
     qs.has('move') ? Math.max(0, +qs.get('move') || 0) : -1);
-  // ?coarseview=linear: while the half-resolution grid runs, its design is shown interpolated to the display grid
-  // instead of as blocks of 2x2x2 cells (the same iterate either way)
-  if (qs.get('coarseview') === 'linear') M._tp_set_coarse_view(1);
+  // While the half-resolution grid runs, its design is shown interpolated linearly to the display grid.
+  // ?coarseview=blocks: every coarse cell as its 2x2x2 cells instead (the same iterate either way)
+  if (qs.has('coarseview')) M._tp_set_coarse_view(qs.get('coarseview') === 'blocks' ? 0 : 1);
   // ?adapt=T: a coarse phase ends when the objective changes by less than T (relative) over 20 updates, twice in a
   // row (default 5e-4); ?adapt=0: the coarse phases last ?coarse= / ?move= updates
   if (qs.has('adapt')) M._tp_set_adapt(Math.max(0, +qs.get('adapt') || 0));
