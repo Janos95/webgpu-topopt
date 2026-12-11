@@ -107,7 +107,7 @@ to the GPU time; they agree within 3%.
 cpp/tools/fetch_deps.sh all                      # once (Dawn, Dawn v20260911 for the fingerprints, ninja, emsdk)
 cmake -S cpp -B cpp/build/ref -G Ninja -DCMAKE_MAKE_PROGRAM=$PWD/cpp/third_party/tools/ninja \
       -DDawn_DIR=$PWD/cpp/third_party/dawn-v20260911.162847/lib64/cmake/Dawn && cmake --build cpp/build/ref
-cpp/tests/check.sh                               # 20 scripted sessions + recorder: all fingerprints match
+cpp/tests/check.sh                               # 21 scripted sessions + recorder: all fingerprints match
 cpp/tools/build_web.sh --check                   # cpp/web/ is up to date
 node cpp/tests/page_check.mjs 128                # page check passed
 
@@ -134,8 +134,8 @@ cpp/build/ref/apps/topopt_solver_trace --scene footbridge --n 256 --runs 3 --set
 ## Measurements
 
 All on the local RTX 4070 Ti SUPER (NVIDIA 595.71), Dawn v20260911 (`cpp/build/ref`), 512x256x256, minima over three
-rounds, entry = 4941492 (the hand-in commit differs from it in this file, the page text, a comment in one kernel and the
-trace tool's usage text). Baseline = 2beff76 binary with
+rounds, entry = 4941492 (the hand-in commit differs from it in this file, the page text, a comment in one kernel, the
+trace tool's usage text and the option `sparseCoarseMasks`, which is off). Baseline = 2beff76 binary with
 `--sparse 1 --coarse-start 100`. Tables from `scratch/fable/contest/report.py fin3/base fin3/entry` (the tsv files
 and logs are in `scratch/fable/contest/fin3/`; `fin/` and `fin2/` hold two earlier rounds of earlier commits).
 
@@ -301,9 +301,15 @@ arches carry fewer, thicker hangers at a J that is 2.2% lower).
 
 ## Checks (the hand-in commit, built from a clean worktree)
 
-- `cpp/tests/check.sh`: all fingerprints match. The 17 fingerprints of 2beff76 are unchanged; three cases are new
-  (`64x32x32_{base,deck,footbridge}_move`: coarse opening with a second level, coarse grid on moves, hand-back
-  options, `stateEvery`, `coarseVoidStrip`, `sparseStay`, `sparseRings 1`, `sparseRebuildRatio`).
+- `cpp/tests/check.sh`: all fingerprints match. The 17 fingerprints of 2beff76 are unchanged; four cases are new:
+  `64x32x32_{base,deck,footbridge}_move` (coarse opening with a second level, coarse grid on moves, hand-back
+  options, `stateEvery`, `coarseVoidStrip`, `sparseStay`, `sparseRings 1`, `sparseRebuildRatio`) and
+  `128x64x64_base_sparse_cmask` (`sparseCoarseMasks`, an option that is off in the demos).
+- `cpp/tools/build_web.sh --check`: up to date. `node cpp/tests/page_check.mjs 128`: passed.
+- Page text: 3d.html describes the 200-update coarse opening, the hand-back, the coarse grid on moves (with the
+  coarse deck's thickness and the void strip), sparse updates including the stay rule and the rebuilds of the
+  active parts, the dense refresh at every sixteenth CG step and the skipped state steps. `cpp/README.md` documents
+  every new option.
 - Stress sessions of `topopt_solver_trace` (drags of 10 to 390 updates during the opening, across a hand-back,
   right after one): no non-finite J, at most 6 closed-gate full-grid updates in a row, designs recover.
 - `scratch/fable/contest/soak.mjs` (the page in headless Chromium: random drags of the load, the spline handles
@@ -340,6 +346,13 @@ arches carry fewer, thicker hangers at a J that is 2.2% lower).
 - Quarter-resolution start (`coarseStart2`, kept as an option, off): reaches the baseline's J(348) sooner and
   settles 1% lower, but the designs are visibly simpler (base: 3 holes instead of 5).
 - Keeping the CG search direction across design steps: the gate stays closed in 446 to 673 of 700 updates.
+- Coarse levels that hold their nodes outside the active set in sparse updates (`sparseCoarseMasks`, in the code
+  as an option, off): the root-cause treatment of point 7. With one such level the closed-gate updates on the full
+  grid go from 39 to 20 (deck) and from 40 to 14 (footbridge) and corners skips more state steps, but the objective
+  of the frozen design at equal GPU time did not change beyond its noise of 0.1%, and the sessions' GPU time
+  changes by -4% (corners) to +1%.
+- A coarse footbridge deck with reduced stiffness (to match the bending stiffness of the real deck, which is half
+  as thick as a coarse cell): the opening gets worse (J of the design at update 228: 4.0656 -> 4.0707 to 4.0801).
 - Sparse updates on the coarse grid: base 8% faster, corners, deck and footbridge 1 to 3% slower.
 - A larger skip tolerance for the state step (0.1, 0.2 instead of 0.05), a state step only every 4th update, a stay
   factor of 8: within 3% either way. A dense refresh every 24th or 32nd state step: up to 8% faster on the deck,

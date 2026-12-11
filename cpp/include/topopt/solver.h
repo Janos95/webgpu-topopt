@@ -87,6 +87,11 @@ struct SolverParams {
   // the multigrid correction overshoots there, so that r.z over-estimates the state's error (by a factor of up to
   // 200) and closes the gate. Such a reading also counts as mild for sparseStay.
   double sparseRebuildRatio = 0;
+  // A sparse state step solves on the active nodes with all others held, but its multigrid correction comes from
+  // coarse levels that know nothing of the held nodes. With sparseCoarseMasks = n the coarse levels 1 .. n hold
+  // their nodes outside the active set as well in sparse updates (a node of level l is active when the fine node it
+  // lies on is). Dense updates are as before.
+  int sparseCoarseMasks = 0;
   // Coarse-to-fine start: the first coarseStart updates after init() run on a grid of half the resolution (an eighth
   // of the cells, so they cost about a sixth); phi() shows that design, every coarse cell as eight cells. Then the
   // design and the displacement are interpolated to this grid and the updates continue here. 0: off. Needs grid

@@ -261,6 +261,11 @@ struct Solver::Impl {
   };
   bool sparseReady = false, activityDirty = false;
   wgpu::Buffer brickU, Mb, Db, DUb, Dlast, MASKS, COUNTS, PART_STATS;
+  // sparseCoarseMasks: the active-node masks of the coarse levels 1 .. n (index = level) and their small uniforms;
+  // buildActive: the ops being built bind them instead of the levels' own masks
+  std::vector<wgpu::Buffer> actMask, actMaskU;
+  bool buildActive = false;
+  const wgpu::Buffer& maskOf(uint32_t l) const { return buildActive && l < actMask.size() && actMask[l] ? actMask[l] : levels[l].MASK; }
   uint32_t nbx = 0, nby = 0, nbz = 0, wpr = 0;
   uint64_t partBigEntries = 0;
   Tiling tNode, tElem, tElemU, tCoarse, tDesign;
@@ -914,6 +919,17 @@ struct Solver::Impl {
     brickU = uniform(80);
     Mb = buf(words * 4); Db = buf(words * 4); DUb = buf(words * 4); Dlast = buf(words * 4);
     MASKS = buf(lv.maskWords * 4);
+    {
+      const uint32_t nm = uint32_t(std::min<size_t>(size_t(std::max(0, o.sparseCoarseMasks)), levels.size() >= 2 ? levels.size() - 2 : 0));
+      actMask.assign(nm + 1, nullptr); actMaskU.assign(nm + 1, nullptr);
+      for (uint32_t l = 1; l <= nm; l++) {
+        const Level& cl = levels[l];
+        actMask[l] = buf(cl.maskWords * 4);
+        actMaskU[l] = uniform(16);
+        const uint32_t u[4] = {l, cl.maskStride, cl.nny, cl.nnz};
+        queue.WriteBuffer(actMaskU[l], 0, u, sizeof u);
+      }
+    }
     COUNTS = buf(64);
     PART_STATS = buf(partBigEntries * 16);
     uint32_t counts[16] = {};
@@ -956,6 +972,11 @@ struct Solver::Impl {
     out.push_back(named(opOf(pipe("brickdil", 0), {}, brickU, {{1, Mb}, {2, Db}, {3, DUb}, {4, Dlast}}, wx, ceilDiv(nwg, wx), 1), "brickdil @L0"));
     out.push_back(named(opOf(pipe("nodemask", 0), {}, brickU, {{1, lv.MASK}, {2, Db}, {3, MASKS}}, ceilDiv(lv.maskStride, 64), lv.nny, lv.nnz), "nodemask @L0",
                         2 * MASKS.GetSize()));
+    for (uint32_t l = 1; l < actMask.size(); l++) {
+      const Level& cl = levels[l];
+      out.push_back(named(opOf(pipe("nodemaskc", 0), {}, brickU, {{1, cl.MASK}, {2, Db}, {3, actMask[l]}}, ceilDiv(cl.maskStride, 64), cl.nny, cl.nnz, {{4, gpu::Res(actMaskU[l])}}),
+                          "nodemaskc", 2 * actMask[l].GetSize()));
+    }
     for (Tiling* tl : {&tNode, &tElem, &tElemU, &tCoarse, &tDesign})
       out.push_back(named(opOf(pipe("tilelist", 0), {}, brickU, {{1, tl->U}, {2, tl == &tElemU ? DUb : Db}, {3, tl->flags}, {4, COUNTS}, {5, tl->list}}, 1, 1, 1),
                           "tilelist @L0"));
@@ -1023,7 +1044,7 @@ struct Solver::Impl {
     const bool usesPairZ = lv.f16B || lv.f16X;
     Words words = gridWords(lv);
     for (const Word& w : {F(omega), U(0), U(0), U(0), F(0), U(0), U(0), U(0)}) words.push_back(w);
-    Binds binds{{1, B}, {2, lv.E}, {3, lv.MASK}, {4, Y}};
+    Binds binds{{1, B}, {2, lv.E}, {3, maskOf(l)}, {4, Y}};
     if (usesPairZ) binds.emplace_back(5, S);
     return op3D("jac0", l, {{"F16_B", b01(lv.f16B)}, {"F16_Y", b01(lv.f16X)}}, words, binds, ceilDiv(lv.nnx, 16), ceilDiv(lv.nny, 16),
                 usesPairZ ? lv.nnzP : lv.nnz);
@@ -1040,7 +1061,7 @@ struct Solver::Impl {
     Words words = gridWords(lv);
     for (const Word& w : {F(omega), U(lc ? lc->nny : 0), U(lc ? lc->stride : 0), U(lc ? double(lc->nPlane) : 0), F(0), U(lc ? lc->nnz : 0), U(0), U(0)})
       words.push_back(w);
-    Binds binds{{2, B}, {3, lv.E}, {4, j.sparse ? MASKS : lv.MASK}, {5, Y}, {1, X}};
+    Binds binds{{2, B}, {3, lv.E}, {4, j.sparse ? MASKS : maskOf(l)}, {5, Y}, {1, X}};
     if (doProlong) binds.emplace_back(6, j.xc);
     if (j.doDotRZ) binds.emplace_back(7, PART_BIG);
     if (usesS) binds.emplace_back(8, S);
@@ -1060,7 +1081,7 @@ struct Solver::Impl {
     const bool f16X = fl.f16X, f16B = fl.f16B, f16BC = c.f16B;
     Words words = gridWords(fl);
     for (const Word& w : {U(c.nnx), U(c.nny), U(c.nnz), U(c.stride), U(double(c.nPlane)), F(0), U(0), U(0)}) words.push_back(w);
-    Binds binds{{2, B}, {3, fl.E}, {4, sparse ? MASKS : fl.MASK}, {5, c.MASK}, {6, BC}, {1, X}};
+    Binds binds{{2, B}, {3, fl.E}, {4, sparse ? MASKS : maskOf(lf)}, {5, maskOf(lf + 1)}, {6, BC}, {1, X}};
     if (f16X || f16B || f16BC) binds.emplace_back(7, S);
     Flags flags{{"F16_X", b01(f16X)}, {"F16_B", b01(f16B)}, {"F16_BC", b01(f16BC)}};
     Binds extra;
@@ -1705,11 +1726,27 @@ struct Solver::Impl {
       st.push_back(wrapList(opMat(0, true, vIn, r, f, ms), IND_SPARSE, tNode));
       st.push_back(wrapInd(opResidRestrict(0, zTmp, r, c1.b), IND_DENSE));
       st.push_back(wrapInd(opZero(c1.b, c1.f16B ? c1.nVecP : c1.nVec), IND_SPARSE));
-      st.push_back(wrapList(opResidRestrict(0, zTmp, r, c1.b, true), IND_SPARSE, tCoarse));
       const VcOpts vo{true, int(rz), int(rr), true};
-      Ops vc;
-      const wgpu::Buffer xc = vcycleFrom(vc, 1, c1.b, z, vo);
-      for (const Op& op : vc) st.push_back(wrapInd(op, IND_STATE1));
+      wgpu::Buffer xc;
+      if (actMask.size() > 1) {
+        // sparseCoarseMasks: the sparse state step is a solve on the active nodes with the others held. Its coarse
+        // levels hold their nodes outside the active set too, so that the coarse correction fits that problem; the
+        // dense step keeps the levels' own masks. Two V-cycles, one per group.
+        buildActive = true;
+        st.push_back(wrapList(opResidRestrict(0, zTmp, r, c1.b, true), IND_SPARSE, tCoarse));
+        Ops vcS;
+        xc = vcycleFrom(vcS, 1, c1.b, z, vo);
+        buildActive = false;
+        for (const Op& op : vcS) st.push_back(wrapInd(op, IND_SPARSE));
+        Ops vcD;
+        if (vcycleFrom(vcD, 1, c1.b, z, vo).Get() != xc.Get()) throw std::logic_error("topopt::Solver: V-cycle buffers");
+        for (const Op& op : vcD) st.push_back(wrapInd(op, IND_DENSE));
+      } else {
+        st.push_back(wrapList(opResidRestrict(0, zTmp, r, c1.b, true), IND_SPARSE, tCoarse));
+        Ops vc;
+        xc = vcycleFrom(vc, 1, c1.b, z, vo);
+        for (const Op& op : vc) st.push_back(wrapInd(op, IND_STATE1));
+      }
       {
         JacOpts j;
         j.xc = xc; j.doDotRZ = true; j.sRZ = int(rz); j.sRR = int(rr); j.noReduce = true;

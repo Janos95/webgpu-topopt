@@ -83,6 +83,7 @@ vupdae F16_Z=1 RIBBON=1 UPDATE=1
 brickscan
 brickdil
 nodemask
+nodemaskc
 tilelist
 spmode
 redvoid
