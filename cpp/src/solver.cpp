@@ -46,7 +46,7 @@ constexpr uint32_t IND_ACT = 9;  // the rebuild of the active set after a design
 // what such an update runs instead
 constexpr uint32_t IND_STATE1 = 10, IND_SKIP = 11;
 constexpr uint32_t SL_ZERO = 700;  // a slot that nothing writes
-constexpr uint32_t SL_SP_MODE = 200, SL_SP_END = 214;  // slots of shaders/solver/spmode.wgsl
+constexpr uint32_t SL_SP_MODE = 200, SL_SP_END = 215;  // slots of shaders/solver/spmode.wgsl
 constexpr uint32_t SL_TAKEOVER = 680;  // 4 slots: f.v, f.v - v.K v, |r|^2 of the interpolated displacement at a takeover
 constexpr size_t MV_WORD = 9, NPARTS_WORD = 19;  // words of the design uniform block that some kernels reuse
 constexpr uint32_t MAX_PARTS = 1024, MAX_IND_SLOTS = 256;

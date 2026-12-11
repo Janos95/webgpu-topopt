@@ -7,8 +7,8 @@
 // clearance box; 950 updates); the other scenes run 700 updates and move the load between updates 350 and 362
 // (deck: down to half height; base, corners: to y = 0.3). --k K: K updates per recorded step (one encoder);
 // --updates then counts steps, and the scripts advance K updates per step.
-// Steps are submitted --window W (default 4) at a time before their results are read, so that the GPU has work
-// queued while the tool waits.
+// Steps are read back --window W (default 4) at a time and one window late: while the tool waits for a window's
+// results the next one is already queued, so that the GPU always has work.
 // Per update: GPU ms (timestamp queries around the update; minimum over --runs repetitions of the whole session, which
 // is deterministic), whether the energy gate was closed (a second state step ran) and whether the design moved, the
 // objective J = C + vol + per, and the material fraction. The summary lists J and material at fixed update counts and
@@ -153,7 +153,9 @@ int main(int argc, char** argv) {
     }
     std::vector<std::unique_ptr<app::GpuTimer>> timers;
     std::vector<wgpu::Buffer> stage;
-    for (int i = 0; i < std::max(1, a.window); i++) {
+    // two windows of timers and slot copies: the steps of one window are read while those of the next are queued
+    const size_t W = size_t(std::max(1, a.window));
+    for (size_t i = 0; i < 2 * W; i++) {
       timers.push_back(std::make_unique<app::GpuTimer>(gpu, 1));
       wgpu::BufferDescriptor bd;
       bd.size = 4096 * 4;
@@ -181,9 +183,8 @@ int main(int argc, char** argv) {
       } else solver->setLoad(sc->load);
       solver->init();
       app::runUntilReady(gpu, *solver);
-      std::vector<int> pending;
-      struct Active { bool coarse; double Cref, cells; };  // the grid that ran a pending step
-      std::vector<Active> pendingActive;
+      struct Pending { int u; size_t slot; bool coarse; double Cref, cells; };  // a submitted step and the grid that ran it
+      std::vector<Pending> pending;
       for (int u = 0; u < a.updates; u++) {
         const int tu = u * a.k;  // the scripts are indexed by the update number
         if (a.freezeAt >= 0 && tu == a.freezeAt) {
@@ -203,9 +204,10 @@ int main(int argc, char** argv) {
           ld.cy = mixd(sc->load.cy, a.dragCy, a.dragTo > a.dragFrom ? clamp01(double(tu - a.dragFrom) / (a.dragTo - a.dragFrom)) : 1.0);
           solver->setLoad(ld);
         }
-        // Steps are submitted `window` at a time before any result is read; each has its own timer and its own copy
-        // of the scalar slots.
-        const size_t w = pending.size();
+        // Each step has its own timer and its own copy of the scalar slots. Results are read one window late: while
+        // the tool waits for a window's readbacks, the next window is already queued, so the GPU never idles (idle
+        // gaps lower its clocks, which makes cheap updates look slower than they are).
+        const size_t w = size_t(u) % (2 * W);
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
         timers[w]->begin(enc);
         for (int j = 0; j < a.k; j++) solver->encodeStep(enc);
@@ -217,32 +219,31 @@ int main(int argc, char** argv) {
         enc.CopyBufferToBuffer(act.scalarSlots(), 0, stage[w], 0, 4096 * 4);
         wgpu::CommandBuffer cb = enc.Finish();
         gpu.device.GetQueue().Submit(1, &cb);
-        pending.push_back(u);
-        // an update on a coarser grid (the opening, or after a move of the controls) is read back at once: its
-        // statistics come through the API, which reports the grid that is running
-        pendingActive.push_back({solver->onCoarseGrid(), act.referenceCompliance(), double(act.grid().cells())});
-        if (pending.size() < size_t(a.window) && u + 1 < a.updates) continue;
-        for (size_t i = 0; i < pending.size(); i++) {
-          Row& r = rows[size_t(pending[i])];
-          r.ms = std::min(r.ms, timers[i]->readMs()[0]);
-          const double Cref = pendingActive[i].Cref;
-          r.coarse = pendingActive[i].coarse;
-          const std::vector<float> S = gpu.readAs<float>(stage[i], 0, 4096);
+        pending.push_back({u, w, solver->onCoarseGrid(), act.referenceCompliance(), double(act.grid().cells())});
+        const bool last = u + 1 == a.updates;
+        if (pending.size() < 2 * W && !last) continue;
+        const size_t nRead = last ? pending.size() : W;
+        for (size_t i = 0; i < nRead; i++) {
+          const Pending& pe = pending[i];
+          Row& r = rows[size_t(pe.u)];
+          r.ms = std::min(r.ms, timers[pe.slot]->readMs()[0]);
+          const double Cref = pe.Cref;
+          r.coarse = pe.coarse;
+          const std::vector<float> S = gpu.readAs<float>(stage[pe.slot], 0, 4096);
           const double fv = S[128], rv = S[129];
           r.closed = S[161] > 0.5;
           r.gate = fv != 0 ? double(S[0]) / (params.gateEnergy * fv) : 0;
           r.design = S[0] <= params.gateEnergy * S[128];
           r.C = (fv + rv) / Cref; r.vol = S[131]; r.per = S[132];
           r.J = r.C + r.vol + r.per;
-          r.volFrac = double(S[133]) / pendingActive[i].cells;
+          r.volFrac = double(S[133]) / pe.cells;
           r.sparse = S[200] > 0.5;
           r.active = S[203] > 0 ? double(S[202]) / double(S[203]) : 1;
           r.voidErr = params.gateEnergy * fv > 0 ? double(S[204]) / (params.gateEnergy * fv) : 0;
           r.step = S[262]; r.scale = S[126];
           r.skip = S[212] > 0.5;  // the update had no state step  // the design step taken (trial length times scale) and the scale after it
         }
-        pending.clear();
-        pendingActive.clear();
+        pending.erase(pending.begin(), pending.begin() + long(nRead));
       }
       gpu.waitIdle();
     }

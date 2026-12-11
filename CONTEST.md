@@ -26,8 +26,9 @@ done**: large rearrangements of the design run on the half-resolution grid, and 
    CG step per update keeps the state's energy error at a thousandth (cantilever) to a tenth (corners) of the gate's
    tolerance. A sparse update whose last measured error is below a twentieth of the tolerance takes the design step
    alone (with the element energies of the unchanged displacement in the new stiffness); at most two updates in a row
-   do so. On base and corners this is 60 to 75% of the full-grid updates, each about half the work; the objective's
-   course is the same to four digits (settled J base 5.6510 -> 5.6509, corners 4.6918 -> 4.6927).
+   do so, and the dense refresh of point 4 counts the updates that do take a state step. On base and corners this is
+   45 to 65% of the full-grid updates, each about half the work; the objective's course is the same to four digits
+   (settled J base 5.6510 -> 5.6507, corners 4.6918 -> 4.6970).
 
 6. **The coarse design is written into the display field once per frame** (`deferShow`, `Solver::encodeShow`)
    instead of after every coarse update (8% of a coarse update at 512). The frontends call `encodeShow` before they
@@ -66,8 +67,10 @@ cpp/build/ref/apps/topopt_solver_trace --scene footbridge --n 256 --runs 3 --set
   with the entry's binary: `--sparse 1 --coarse-start 100 --set coarseOnMove=0 --set takeoverSharpen=0
   --set takeoverScale=0 --set sparsePeriod=8 --set sparseRebuild=1 --set sparseCalm=0.25`.
 - Updates on the coarse grid are read back with the window like all others (2beff76 waited for a blocking statistics
-  readback after every coarse update). New columns at the end of the tsv: `step`, `scale`, `coarse` (1: the update
-  ran on the coarse grid; J, C, vol, per, volFrac, gate, closed are then that grid's). New options: `--set name=value`,
+  readback after every coarse update), and results are read one window late, so that the next window is already
+  queued while the tool waits (no idle gaps between windows). New columns at the end of the tsv: `step`, `scale`, `coarse` (1: the update
+  ran on the coarse grid; J, C, vol, per, volFrac, gate, closed are then that grid's), `skip` (1: the update had no
+  state step). New options: `--set name=value`,
   `--freeze-at U`.
 
 ## A caveat about the primary metric

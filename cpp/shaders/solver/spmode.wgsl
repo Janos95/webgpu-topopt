@@ -34,7 +34,10 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     // and a calm state: the energy error of the last update well inside the gate. Outside the active set the
     // displacement is frozen between dense updates, which is harmless only while the state hardly changes.
     let calm = S[P.gslot] <= P.calm * P.gmax * S[P.ffslot];
-    let sparse = eligible && synced && voidOk && lastOpen && calm && (since + 1.0 < f32(P.period));
+    // (the period counts the updates that take a state step: the void's displacement only falls behind there. With
+    // stateEvery > 1 that is S[214]; otherwise every sparse update has one.)
+    let sinceState = select(since, S[214u], P.stateEvery > 1u);
+    let sparse = eligible && synced && voidOk && lastOpen && calm && (sinceState + 1.0 < f32(P.period));
     // (the copy costs a pass over the displacement: only when the next update could be sparse)
     let wantSync = eligible && voidOk && lastOpen && calm;
     if (!sparse) { S[207u] = select(0.0, 1.0, wantSync); }
@@ -55,6 +58,7 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     let skip = sparse && P.stateEvery > 1u && veryCalm && (u32(skips) + 1u < P.stateEvery);
     S[212u] = select(0.0, 1.0, skip);
     S[213u] = select(0.0, skips + 1.0, skip);
+    if (P.stateEvery > 1u) { S[214u] = select(0.0, sinceState + select(1.0, 0.0, skip), sparse); }
     var m = select(1u << 3u, 1u << 4u, sparse);
     if (skip) { m = 1u << 11u; } else { m |= 1u << 10u; }
     if (!sparse && wantSync) { m |= 1u << 5u; }

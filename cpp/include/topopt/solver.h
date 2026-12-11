@@ -72,6 +72,7 @@ struct SolverParams {
   // sparse update whose energy error (of the last state step) is below stateSkipTol times the gate's tolerance
   // leaves the state step out and only takes the design step, with the element energies of the unchanged
   // displacement in the new stiffness. At most stateEvery - 1 updates in a row do so. 1: every update has its state step.
+  // (sparsePeriod counts the updates that take a state step.)
   int stateEvery = 1;
   double stateSkipTol = 0.05;
   // Coarse-to-fine start: the first coarseStart updates after init() run on a grid of half the resolution (an eighth
