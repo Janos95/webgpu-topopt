@@ -1,4 +1,7 @@
-// Solver kernel family 'resrest'. Flags: F16_X, F16_B, F16_BC, SPARSE (dispatched over the active tiles).
+// Solver kernel family 'resrest'. Flags: F16_X, F16_B, F16_BC, SPARSE (dispatched over the active tiles), LSKIP.
+// LSKIP (from level 1 of the sparse state step, whose mask holds every node outside the active set): a tile of coarse
+// nodes whose fine nodes are all held gets zeros, and once BC holds them (LFLAGS = 0, see tilemark.wgsl) its
+// workgroup does nothing. (P.p1, P.p2: tiles along x and y.)
 // The $-braced names are numeric parameters; cpp/src/solver.cpp sets both.
 struct RestrictU {
   nexF: u32, neyF: u32, nezF: u32, nnxF: u32,
@@ -20,6 +23,9 @@ struct RestrictU {
 @group(0) @binding(3) var<storage, read> E: array<u32>;
 @group(0) @binding(4) var<storage, read> MASKF: array<u32>;
 @group(0) @binding(5) var<storage, read> MASKC: array<u32>;
+#if LSKIP
+@group(0) @binding(8) var<storage, read> LFLAGS: array<u32>;
+#endif
 #if !F16_BC
 @group(0) @binding(6) var<storage, read_write> BC: array<f32>;
 #else
@@ -103,6 +109,9 @@ fn loadNode(ix: i32, iy: i32, iz: i32, nPlaneFP: u32, invScX: f32) -> vec3f {
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: vec3u) {
   let lx = lid.x; let ly = lid.y; let lidx = ly * 16u + lx;
 #include "solver/inc/tile.wgsl"
+#if LSKIP
+  if (LFLAGS[(tw.z * P.p2 + tw.y) * P.p1 + tw.x] == 0u) { return; }
+#endif
   let cx0 = i32(tw.x * 7u);
   let cy0 = i32(tw.y * 7u);
 #if !F16_B || F16_BC

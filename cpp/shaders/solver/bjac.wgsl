@@ -1,4 +1,7 @@
-// Solver kernel family 'bjac'. Flags: PROLONG, DOT, F16_X, F16_B, F16_Y, F16_XC.
+// Solver kernel family 'bjac'. Flags: PROLONG, DOT, F16_X, F16_B, F16_Y, F16_XC, SPARSE, LSKIP.
+// LSKIP (level 1 of the sparse state step, whose mask holds every node outside the active set): a tile without an
+// active node gets zeros, and once the buffers of the level hold them (LFLAGS = 0, see tilemark.wgsl) its workgroup
+// does nothing. (P.p2, P.p3: tiles along x and y.)
 // The $-braced names are numeric parameters; cpp/src/solver.cpp sets both.
 struct SmoothU {
   nex: u32, ney: u32, nez: u32, nnx: u32,
@@ -21,6 +24,9 @@ struct SmoothU {
 #endif
 @group(0) @binding(3) var<storage, read> E: array<u32>;
 @group(0) @binding(4) var<storage, read> MASK: array<u32>;
+#if LSKIP
+@group(0) @binding(9) var<storage, read> LFLAGS: array<u32>;
+#endif
 #if !F16_X
 @group(0) @binding(5) var<storage, read_write> Y: array<f32>;
 #else
@@ -165,6 +171,9 @@ fn loadNode(ix: i32, iy: i32, iz: i32, nPlaneP: u32, invScX: f32, ic0: u32, jc0:
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let lx = lid.x; let ly = lid.y; let lidx = ly * 16u + lx;
 #include "solver/inc/tile.wgsl"
+#if LSKIP
+  if (LFLAGS[(tw.z * P.p3 + tw.y) * P.p2 + tw.x] == 0u) { return; }
+#endif
   let bx = i32(tw.x * 15u); let by = i32(tw.y * 15u);
 #if !F16_B || F16_XC || !PROLONG
   let bz0 = i32(tw.z * ${BZ_U}); let bz1 = min(bz0 + ${BZ}, i32(P.nnz));

@@ -1,5 +1,6 @@
 // Solver kernel family 'tileflag': FLAGS[t] = 1 for the tiles of one kernel tiling that touch an active brick, one
-// thread per tile (tilelist.wgsl then lists them).
+// thread per tile (tilelist.wgsl then lists them). Flag DIRTY: a tile that does not touch one gets 2 instead of 0
+// unless it was 0 before (tilemark.wgsl has the meaning).
 // Tile (tx, ty, tz) covers the nodes [t * size + origin - halo0, t * size + origin + size - 1 + halo1] per axis.
 #include "solver/inc/bricks.wgsl"
 struct TileU {
@@ -42,5 +43,9 @@ fn tileActive(t: u32) -> bool {
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {
   let t = g.x + g.y * nw.x * 256u;
+#if DIRTY
+  if (t < T.ntx * T.nty * T.ntz) { FLAGS[t] = select(select(0u, 2u, FLAGS[t] != 0u), 1u, tileActive(t)); }
+#else
   if (t < T.ntx * T.nty * T.ntz) { FLAGS[t] = select(0u, 1u, tileActive(t)); }
+#endif
 }

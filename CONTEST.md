@@ -122,6 +122,15 @@ scheme with the entry's dispatches, to separate A from B (table under "Measureme
    ones leave the far ones out (a flag that the update program keeps on the GPU). The sums, and so the J column, are
    the same to the last digit.
 
+14. **Level 1 of the sparse state step leaves out the tiles without active nodes** (added at 18:10 UTC). With
+   point 8 the first coarse level holds every node outside the active set, so its smoother and its residual write
+   zeros there, on tiles of 30 x 30 x 32 cells of the full grid, in every sparse state step: 1.2 ms on the whole
+   level. Now every such tile has a state on the GPU: once a sparse state step has zeroed it, its workgroups return
+   at once, until a dense state step has written other values there or the tile has become active and inactive
+   again (`tileflag` with `DIRTY`, `tilemark`; `bjac` and `resrest` with `LSKIP`). The values that the active nodes
+   read are the same zeros; the traces, the designs and the settled J are unchanged. A sparse state step costs 0.4
+   to 0.7 ms less on every scene.
+
 One adjustment of the coarse grid's regions, for equivalence of the designs (`coarseVoidStrip`, demos: 4): on the
 coarse grid the void kept above a ribbon reaches at least four coarse cells beyond the ribbon's edges. Without it the
 half-resolution grid grows an arch beside and above the footbridge deck when the clearance box is pushed under it (the

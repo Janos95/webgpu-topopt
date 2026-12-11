@@ -286,6 +286,16 @@ struct Solver::Impl {
   uint32_t nbx = 0, nby = 0, nbz = 0, wpr = 0;
   uint64_t partBigEntries = 0;
   Tiling tNode, tElem, tElemU, tCoarse, tDesign;
+  // level 1 of the sparse state step (with sparseCoarseMasks its nodes outside the active set are held): the tiles of
+  // its smoother and of its residual + restriction, with a state per tile: 1 it has an active node; 0 it has none and
+  // the level's buffers hold zeros there (which is what the kernels would write), so its workgroups are left out
+  // (bjac.wgsl, LSKIP); 2 it has none but the buffers hold other values. A dense state step turns every 0 into 2, a
+  // rebuild of the active set makes a tile that is no longer active 2, and a sparse state step, which runs the
+  // tiles in state 2 once more, turns every 2 into 0.
+  Tiling tL1, tL1R;
+  Op opTileMark(const Tiling& t, uint32_t from, uint32_t to) {
+    return opThreads("tilemark", 0, {}, {U(t.count()), U(from), U(to), U(0)}, {{1, t.flags}}, t.count());
+  }
 
   // coarse-to-fine start: a solver of half the resolution runs the opening; see startCoarse()
   std::unique_ptr<Solver> coarse;
@@ -984,6 +994,23 @@ struct Solver::Impl {
     // cell tiles of the design step's line search and step
     mk(tDesign, 4, designGroups(), {16, 16, int32_t(std::min(lv.bz, 16u))}, {0, 0, 0}, {0, 0, 0});
     queue.WriteBuffer(COUNTS, 0, counts, sizeof counts);
+    if (o.sparseBlurMask && actMask.size() > 1 && levels.size() > 2) {
+      // tiles in units of this grid's nodes: a node of level 1 is every second node, one of level 2 every fourth
+      auto mkFlags = [&](Tiling& t, std::array<uint32_t, 3> nt, std::array<int32_t, 3> s, int32_t org, int32_t h1) {
+        t.ntx = nt[0]; t.nty = nt[1]; t.ntz = nt[2]; t.slot = 15;
+        t.flags = buf(uint64_t(t.count()) * 4);
+        t.U = uniform(80);
+        const int32_t u[20] = {int32_t(nt[0]), int32_t(nt[1]), int32_t(nt[2]), 15, s[0], s[1], s[2], 0, org, org, org, 0, 0, 0, 0, 0, h1, h1, h1, 0};
+        queue.WriteBuffer(t.U, 0, u, sizeof u);
+        const std::vector<uint32_t> ones(t.count(), 1u);  // "everything active" until the first activity pass
+        queue.WriteBuffer(t.flags, 0, ones.data(), ones.size() * 4);
+      };
+      const Level &l1 = levels[1], &l2 = levels[2];
+      // smoother: nodes [15 t, 15 t + 14] of level 1 (z: [bz t, bz t + bz - 1])
+      mkFlags(tL1, {ceilDiv(l1.nnx, 15), ceilDiv(l1.nny, 15), ceilDiv(l1.nnz, l1.bz)}, {30, 30, 2 * int32_t(l1.bz)}, 0, -1);
+      // residual + restriction: nodes [7 t, 7 t + 6] of level 2 (z: [bzC t, ...]), each from the nodes 2 c - 1 .. 2 c + 1 of level 1
+      mkFlags(tL1R, {ceilDiv(l2.nnx, 7), ceilDiv(l2.nny, 7), ceilDiv(l2.nnz, l1.bzC)}, {28, 28, 4 * int32_t(l1.bzC)}, -2, 1);
+    }
     if (o.sparseBlurMask) {
       // (zero = "skip nothing" until the first activity pass has written the tile flags and these words)
       for (int i = 0; i < 5; i++) {
@@ -1026,6 +1053,11 @@ struct Solver::Impl {
       const uint32_t fw = ceilDiv(tl->count(), 256), fx = std::min(fw, 32768u);
       out.push_back(named(opOf(pipe("tileflag", 0), {}, brickU, {{1, tl->U}, {2, tl == &tElemU ? DUb : Db}, {3, tl->flags}}, fx, ceilDiv(fw, fx), 1), "tileflag @L0"));
       out.push_back(named(opOf(pipe("tilelist", 0), {}, tl->U, {{3, tl->flags}, {4, COUNTS}, {5, tl->list}}, 1, 1, 1), "tilelist @L0"));
+    }
+    for (Tiling* tl : {&tL1, &tL1R}) {
+      if (!tl->flags) continue;
+      const uint32_t fw = ceilDiv(tl->count(), 256), fx = std::min(fw, 32768u);
+      out.push_back(named(opOf(pipe("tileflag", 0, {{"DIRTY", "1"}}), {}, brickU, {{1, tl->U}, {2, Db}, {3, tl->flags}}, fx, ceilDiv(fw, fx), 1), "tileflag @L0"));
     }
     for (int i = 0; i < 5 && blurSkip[0]; i++) {
       const auto gr = blurGroups(BLUR_AXIS[i]);
@@ -1117,16 +1149,20 @@ struct Solver::Impl {
     const Level* lc = doProlong ? &levels[l + 1] : nullptr;
     const bool f16X = lv.f16X, f16B = lv.f16B, f16Y = lv.f16X, f16XC = doProlong && lc->f16X;
     const bool usesS = f16X || f16B || f16Y || f16XC;
+    const uint32_t gx = ceilDiv(lv.nnx, 15), gy = ceilDiv(lv.nny, 15), gz = ceilDiv(lv.nnz, lv.bz);
+    // (level 1 of the sparse state step: tiles without an active node are left out, see bjac.wgsl)
+    const bool lskip = buildActive && l == 1 && bool(tL1.flags);
     Words words = gridWords(lv);
-    for (const Word& w : {F(omega), U(lc ? lc->nny : 0), U(lc ? lc->stride : 0), U(lc ? double(lc->nPlane) : 0), F(0), U(lc ? lc->nnz : 0), U(0), U(0)})
+    for (const Word& w : {F(omega), U(lc ? lc->nny : 0), U(lc ? lc->stride : 0), U(lc ? double(lc->nPlane) : 0), F(0), U(lc ? lc->nnz : 0), U(lskip ? gx : 0),
+                          U(lskip ? gy : 0)})
       words.push_back(w);
     Binds binds{{2, B}, {3, lv.E}, {4, j.sparse ? MASKS : maskOf(l)}, {5, Y}, {1, X}};
     if (doProlong) binds.emplace_back(6, j.xc);
     if (j.doDotRZ) binds.emplace_back(7, PART_BIG);
     if (usesS) binds.emplace_back(8, S);
-    const uint32_t gx = ceilDiv(lv.nnx, 15), gy = ceilDiv(lv.nny, 15), gz = ceilDiv(lv.nnz, lv.bz);
     Flags flags{{"PROLONG", b01(doProlong)}, {"DOT", b01(j.doDotRZ)}, {"F16_X", b01(f16X)}, {"F16_B", b01(f16B)}, {"F16_Y", b01(f16Y)},
                 {"F16_XC", b01(f16XC)}};
+    if (lskip) { flags.emplace_back("LSKIP", "1"); binds.emplace_back(9, tL1.flags); }
     Binds extra;
     if (j.sparse) { flags.emplace_back("SPARSE", "1"); extra.emplace_back(11, tNode.list); }
     out.push_back(op3D("bjac", l, flags, words, binds, gx, gy, gz, extra));
@@ -1138,11 +1174,14 @@ struct Solver::Impl {
   Op opResidRestrict(uint32_t lf, const wgpu::Buffer& X, const wgpu::Buffer& B, const wgpu::Buffer& BC, bool sparse = false) {
     const Level &fl = levels[lf], &c = levels[lf + 1];
     const bool f16X = fl.f16X, f16B = fl.f16B, f16BC = c.f16B;
+    const uint32_t gx = ceilDiv(c.nnx, 7), gy = ceilDiv(c.nny, 7);
+    const bool lskip = buildActive && lf == 1 && !sparse && bool(tL1R.flags);  // as in opBlkJacobi
     Words words = gridWords(fl);
-    for (const Word& w : {U(c.nnx), U(c.nny), U(c.nnz), U(c.stride), U(double(c.nPlane)), F(0), U(0), U(0)}) words.push_back(w);
+    for (const Word& w : {U(c.nnx), U(c.nny), U(c.nnz), U(c.stride), U(double(c.nPlane)), F(0), U(lskip ? gx : 0), U(lskip ? gy : 0)}) words.push_back(w);
     Binds binds{{2, B}, {3, fl.E}, {4, sparse ? MASKS : maskOf(lf)}, {5, maskOf(lf + 1)}, {6, BC}, {1, X}};
     if (f16X || f16B || f16BC) binds.emplace_back(7, S);
     Flags flags{{"F16_X", b01(f16X)}, {"F16_B", b01(f16B)}, {"F16_BC", b01(f16BC)}};
+    if (lskip) { flags.emplace_back("LSKIP", "1"); binds.emplace_back(8, tL1R.flags); }
     Binds extra;
     if (sparse) { flags.emplace_back("SPARSE", "1"); extra.emplace_back(11, tCoarse.list); }
     return op3D("resrest", lf, flags, words, binds, ceilDiv(c.nnx, 7), ceilDiv(c.nny, 7), ceilDiv(c.nnz, fl.bzC), extra);
@@ -1839,6 +1878,14 @@ struct Solver::Impl {
         xc = vcycleFrom(vcS, 1, c1.b, z, vo);
         buildActive = false;
         for (const Op& op : vcS) st.push_back(wrapInd(op, IND_SPARSE));
+        if (tL1.flags) {
+          // a sparse state step has zeroed the level-1 tiles that have no active node; a dense one writes other
+          // values there (see tL1)
+          for (const Tiling* tl : {&tL1, &tL1R}) {
+            st.push_back(wrapInd(opTileMark(*tl, 2, 0), IND_SPARSE));
+            st.push_back(wrapInd(opTileMark(*tl, 0, 2), IND_DENSE));
+          }
+        }
         Ops vcD;
         if (vcycleFrom(vcD, 1, c1.b, z, vo).Get() != xc.Get()) throw std::logic_error("topopt::Solver: V-cycle buffers");
         for (const Op& op : vcD) st.push_back(wrapInd(op, IND_DENSE));
@@ -2006,6 +2053,8 @@ struct Solver::Impl {
     if (o.sparse && activityDirty) {  // the design, the load or the regions changed outside the design step
       ensureSparse();
       writeBrickUniform();
+      // (whatever happened may have run a state step outside the sparse program: the level-1 tiles are not zeroed)
+      for (const Tiling* tl : {&tL1, &tL1R}) if (tl->flags) ctrl.push_back(opTileMark(*tl, 0, 2));
       for (const Op& op : activityOps(true)) ctrl.push_back(op);
     }
     activityDirty = false;
