@@ -355,11 +355,6 @@ moves, which are 76 and 116 updates apart in the script.
   build, at 256x128x128, 384x192x192 and 512x256x256): the updates always advance, J stays
   finite, 56 to 62 frames/s, console clean. `page_check.mjs` also passes at 256 and with `?sparse=0`,
   `?coarse=0&move=0` and `?coarseview=linear`.
-- `cpp/tools/build_web.sh --check`: up to date. `node cpp/tests/page_check.mjs 128`: passed.
-- Page text: 3d.html describes the 200-update coarse opening, the hand-back, the coarse grid on moves (with the
-  coarse deck's thickness and the void strip), sparse updates including the stay rule and the rebuilds of the
-  active parts, the dense refresh at every sixteenth CG step and the skipped state steps. `cpp/README.md` documents
-  every new option.
 
 ## Known issues and limits
 
