@@ -1,0 +1,2 @@
+add_executable(topopt_headless main.cpp)
+target_link_libraries(topopt_headless PRIVATE topopt_native)

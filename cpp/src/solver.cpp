@@ -1,0 +1,1197 @@
+// Solver: host side. The kernels are cpp/shaders/solver/*.wgsl.
+//
+// State solver: f32 Q1 elasticity in Walsh-Hadamard modal form, geometric multigrid V-cycle (block-Jacobi / Chebyshev
+// smoothing, rediscretized coarse levels from pooled element stiffness, Cholesky on the coarsest level), one
+// preconditioned CG step per update with the search direction carried across updates, and a second step when the
+// energy gate is closed. Work vectors are Z-paired f16 with power-of-2 scales that live in the scalar slots.
+// Design step: gradient + wide separable smoothing (the SDS direction), a factored line search over four trial steps,
+// a Jacobi relaxation of the phase-field terms, and the interpolation of the new element stiffness, fused with its
+// first pooling. The design passes are dispatched indirectly, so the GPU itself skips them while the gate is closed.
+//
+// The buffers, uniform words, bind slots and dispatch sizes below mirror src/topopt3d_fast.js (page configuration)
+// one to one; scratch/fable/cpp/solver_compare.mjs checks that the two produce bit-identical fields.
+#include "topopt/solver.h"
+
+#include "gpu_util.h"
+#include "jsnum.h"
+#include "wgsl.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <optional>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace topopt {
+
+namespace {
+
+using jsnum::pow2Floor;
+using jsnum::toPrecision;
+
+// scalar slots (f32) in S
+constexpr uint32_t SL_STATE = 0, SL_TIGHT = 64, SL_SCALE = 126, SL_FF = 127, SL_STATS = 128, SL_MM = 256, SL_NSLOTS = 4096;
+constexpr uint32_t SL_DOBJ_DIRTY = 160, SL_SC_R_CUR = 168, SL_SC_Z_CUR = 169, SL_SC_P_IN = 170;
+// groups of the indirect dispatch table (what the control kernels switch on and off)
+constexpr uint32_t IND_DESIGN = 0, IND_DOBJ = 1, IND_STATE2 = 2;
+constexpr size_t MV_WORD = 9, NPARTS_WORD = 19;  // words of the design uniform block that some kernels reuse
+constexpr uint32_t MAX_PARTS = 1024, MAX_IND_SLOTS = 128;
+constexpr int CHEB_DEG0 = 1, CHEB_DEGC = 2;  // smoothing sweeps on level 0 / on the coarse levels
+const double SIGMA = 1.4142135623730951 / 6;  // Modica-Mortola surface tension of the double well
+
+struct Word {
+  enum Type { U, F, I } type;
+  double value;
+};
+Word U(double v) { return {Word::U, v}; }
+Word F(double v) { return {Word::F, v}; }
+Word I(double v) { return {Word::I, v}; }
+using Words = std::vector<Word>;
+using Binds = std::vector<std::pair<uint32_t, wgpu::Buffer>>;
+
+struct Op {
+  wgpu::ComputePipeline pipeline;
+  wgpu::BindGroup bindGroup;
+  uint32_t wx = 1, wy = 1, wz = 1;
+  wgpu::Buffer indirect;  // set: dispatch indirectly from this buffer at indirectOffset
+  uint64_t indirectOffset = 0;
+};
+using Ops = std::vector<Op>;
+struct Phase { const char* name; Ops ops; };
+
+struct Level {
+  uint32_t l = 0, nex = 0, ney = 0, nez = 0, nnx = 0, nny = 0, nnz = 0;
+  uint64_t nn = 0, ndof = 0, ne = 0, neP = 0;
+  uint32_t stride = 0;  // x-stride of the padded nodal planes (multiple of 16)
+  uint64_t nPlane = 0, nVec = 0;
+  uint32_t nnzP = 0;    // z-layers of a Z-paired vector
+  uint64_t nPlaneP = 0, nVecP = 0;
+  uint32_t maskStride = 0;
+  uint64_t maskWords = 0;
+  uint32_t bz = 4, bzC = 4;  // z-depth of the kernels' tiles on this level / of the restriction to the next
+  double eScale = 1, bScaleMul = 1;
+  bool f16E = false, f16B = false, f16X = false;
+  wgpu::Buffer MASK, E, b, xA, xB;
+};
+
+struct Box { uint32_t x0, x1, y0, y1, z0, z1; };
+
+uint32_t ceilDiv(uint64_t a, uint64_t b) { return uint32_t((a + b - 1) / b); }
+
+// 24x24 stiffness of a unit cube (E = 1), 2x2x2 Gauss; local node a = (a&1, a>>1&1, a>>2)
+std::vector<double> computeK0(double nu) {
+  const double lam = nu / ((1 + nu) * (1 - 2 * nu)), mu = 1 / (2 * (1 + nu));
+  double D[6][6] = {};
+  for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) D[i][j] = i == j ? lam + 2 * mu : lam;
+  for (int i = 3; i < 6; i++) D[i][i] = mu;
+  const double g[2] = {-1 / std::sqrt(3.0), 1 / std::sqrt(3.0)};
+  std::vector<double> K(576, 0.0);
+  for (double gx : g) for (double gy : g) for (double gz : g) {
+    double B[6][24] = {};
+    for (int a = 0; a < 8; a++) {
+      const double sx = (a & 1) ? 1 : -1, sy = (a >> 1 & 1) ? 1 : -1, sz = (a >> 2) ? 1 : -1;
+      const double dx = 0.25 * sx * (1 + sy * gy) * (1 + sz * gz), dy = 0.25 * sy * (1 + sx * gx) * (1 + sz * gz),
+                   dz = 0.25 * sz * (1 + sx * gx) * (1 + sy * gy);
+      B[0][3 * a] = dx; B[1][3 * a + 1] = dy; B[2][3 * a + 2] = dz;
+      B[3][3 * a] = dy; B[3][3 * a + 1] = dx;
+      B[4][3 * a + 1] = dz; B[4][3 * a + 2] = dy;
+      B[5][3 * a] = dz; B[5][3 * a + 2] = dx;
+    }
+    for (int i = 0; i < 24; i++) for (int j = 0; j < 24; j++) {
+      double s = 0;
+      for (int p = 0; p < 6; p++) for (int q = 0; q < 6; q++) s += B[p][i] * D[p][q] * B[q][j];
+      K[size_t(i * 24 + j)] += s / 8;  // detJ = 1/8, unit weights
+    }
+  }
+  return K;
+}
+
+// Upper bound on lambda_max(blockdiag_3x3(K0)^-1 K0): 40 steps of power iteration on the 24x24 cube matrix
+double elementBlockLmax(const std::vector<double>& K0) {
+  double Binv[8][9];
+  for (int a = 0; a < 8; a++) {
+    const int o = 3 * a;
+    const double A = K0[size_t(o * 24 + o)], B = K0[size_t(o * 24 + o + 1)], C = K0[size_t(o * 24 + o + 2)];
+    const double D = K0[size_t((o + 1) * 24 + o + 1)], E = K0[size_t((o + 1) * 24 + o + 2)], Fz = K0[size_t((o + 2) * 24 + o + 2)];
+    const double c00 = D * Fz - E * E, c01 = C * E - B * Fz, c02 = B * E - C * D;
+    const double det = A * c00 + B * c01 + C * c02;
+    const double c11 = A * Fz - C * C, c12 = B * C - A * E, c22 = A * D - B * B;
+    const double m[9] = {c00 / det, c01 / det, c02 / det, c01 / det, c11 / det, c12 / det, c02 / det, c12 / det, c22 / det};
+    std::copy(m, m + 9, Binv[a]);
+  }
+  double v[24];
+  for (int i = 0; i < 24; i++) v[i] = std::sin(1.7 * i + 0.3);
+  double lam = 3.16;
+  for (int it = 0; it < 40; it++) {
+    double kv[24], w[24];
+    for (int i = 0; i < 24; i++) {
+      double s = 0;
+      for (int j = 0; j < 24; j++) s += K0[size_t(i * 24 + j)] * v[j];
+      kv[i] = s;
+    }
+    for (int a = 0; a < 8; a++) {
+      const double* m = Binv[a];
+      const int o = 3 * a;
+      const double x = kv[o], y = kv[o + 1], z = kv[o + 2];
+      w[o] = m[0] * x + m[1] * y + m[2] * z;
+      w[o + 1] = m[3] * x + m[4] * y + m[5] * z;
+      w[o + 2] = m[6] * x + m[7] * y + m[8] * z;
+    }
+    double nrm = 0;
+    for (int i = 0; i < 24; i++) nrm += w[i] * w[i];
+    nrm = std::sqrt(nrm);
+    lam = nrm;
+    for (int i = 0; i < 24; i++) v[i] = w[i] / nrm;
+  }
+  return lam;
+}
+
+// asynchronous readback of a small buffer range
+struct Readback {
+  struct Shared { bool pending = false, done = false, ok = false; };
+  wgpu::Buffer rb;
+  uint64_t bytes = 0;
+  std::shared_ptr<Shared> st = std::make_shared<Shared>();
+
+  bool pending() const { return st->pending; }
+  // copies src[0, bytes) (after everything submitted so far) and maps the copy
+  void request(const wgpu::Device& device, const wgpu::Buffer& src, uint64_t nbytes) {
+    if (!rb || bytes != nbytes) {
+      rb = gpu::buffer(device, nbytes, wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst, "topopt.readback");
+      bytes = nbytes;
+    }
+    wgpu::CommandEncoder enc = device.CreateCommandEncoder();
+    enc.CopyBufferToBuffer(src, 0, rb, 0, nbytes);
+    wgpu::CommandBuffer cb = enc.Finish();
+    device.GetQueue().Submit(1, &cb);
+    st->pending = true; st->done = false; st->ok = false;
+    std::shared_ptr<Shared> s = st;
+    rb.MapAsync(wgpu::MapMode::Read, 0, nbytes, wgpu::CallbackMode::AllowSpontaneous,
+                [s](wgpu::MapAsyncStatus status, wgpu::StringView) { s->done = true; s->ok = status == wgpu::MapAsyncStatus::Success; });
+  }
+  // true once: the data has arrived (out is filled) or the readback failed (out is empty)
+  bool take(std::vector<float>& out) {
+    if (!st->pending || !st->done) return false;
+    st->pending = false;
+    out.clear();
+    if (st->ok) {
+      const float* p = static_cast<const float*>(rb.GetConstMappedRange(0, bytes));
+      if (p) out.assign(p, p + bytes / 4);
+      rb.Unmap();
+    }
+    return true;
+  }
+};
+
+// options of the op builders below
+struct MatOpts { bool f16X = false; uint32_t scXSlot = SL_SC_P_IN, scYSlot = SL_SC_R_CUR; wgpu::Buffer zTmpOut; double omega0 = 0; };
+struct JacOpts { wgpu::Buffer xc; bool doDotRZ = false; int sRZ = -1, sRR = -1; bool updateScales = false; };
+struct VcOpts { bool doDotRZ = false; int sRZ = -1, sRR = -1; bool skipL0Jac0 = false; };
+struct CgMeta { uint32_t sPrevOpen = 0, sPrevRZ = 0, sPR = 0; };
+
+}  // namespace
+
+struct Solver::Impl {
+  wgpu::Device device;
+  wgpu::Queue queue;
+  Grid g;
+  SolverParams o;
+  uint64_t N = 0;
+  std::vector<Level> levels;
+  double aeScale = 1, lmaxElem = 0, w1 = 0;
+  double preW2[2] = {0, 0}, postW2[2] = {0, 0};
+  std::vector<double> K0host;
+
+  // buffers
+  uint64_t allocated = 0;
+  wgpu::Buffer vBufs[2], r, z, zTmp, pBufs[2], f, loadU, padU, padMoveU, padSave, E, K0, Ltri;
+  wgpu::Buffer phi, AE, dX, dY, phiR, PART_BIG, indBuf, indTable, S;
+  uint64_t padSaveCap = 0;
+  int vIdx = 0;
+
+  // scene, load, pad
+  std::vector<uint8_t> freeBits;  // per node of level 0: bit d set = direction d is free
+  bool haveScene = false, haveLoad = false;
+  Load load;
+  double lastFy = 0, fNorm = 0;
+  struct Patch { uint32_t ix0, ix1, iy, iz0, iz1; };
+  std::optional<Patch> patch;
+  std::optional<Box> padBox, padPrev;
+  bool padMovePending = false;
+
+  // pipelines, ops, programs
+  std::unordered_map<std::string, wgpu::ComputePipeline> pipes;  // by expanded source
+  std::vector<Solver::ShaderText> sources;
+  std::unordered_map<std::string, Op> ops;
+  struct Program { Ops state, stats, design, hier; };
+  std::map<int, Program> progs;  // update program by parity of the displacement ping-pong
+  std::string indTableKey;
+
+  // run state
+  double Cref = 0;
+  bool haveCref = false;
+  uint64_t iter = 0;
+  enum class InitPhase { Idle, Tight, Audit, Ready } phase = InitPhase::Idle;
+  bool reinit = false;
+  int tightIt = 0;
+  Ops tightBatch;
+  Readback slotsRb, statsRb;
+  Stats stats;
+  uint64_t statsSerial = 0, statsIter = 0;
+
+  // ---------------------------------------------------------------- infrastructure
+  wgpu::Buffer buf(uint64_t bytes, wgpu::BufferUsage extra = wgpu::BufferUsage::None, const char* label = "topopt.solver") {
+    const uint64_t size = std::max<uint64_t>(16, (bytes + 15) / 16 * 16);
+    allocated += size;
+    return gpu::buffer(device, size, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst | extra, label);
+  }
+  wgpu::Buffer uniform(uint64_t bytes) { return gpu::buffer(device, bytes, wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst, "topopt.solver.uniform"); }
+  void writeFloats(const wgpu::Buffer& b, uint64_t slot, std::initializer_list<float> v) { queue.WriteBuffer(b, slot * 4, v.begin(), v.size() * 4); }
+
+  bool useLoadPad() const { return o.loadPad > 0; }
+  double gScale() const {
+    const double nun = o.volPenalty / double(N);
+    const double gamn = o.gamma / (SIGMA * g.ny * g.ny);
+    return pow2Floor(16.0 / std::max({2.0 * nun, gamn, 1e-20}));
+  }
+  double dScale() const { return pow2Floor(256.0 / std::max(o.sdsTau, 1e-6)); }
+
+  // template parameters of a kernel that runs on level l (see cpp/shaders/solver/*.wgsl)
+  wgsl::Defines defines(uint32_t l) const {
+    wgsl::Defines d;
+    auto level = [&](const Level& lv, const std::string& sfx) {
+      d.set("BZ" + sfx + "_U", std::to_string(lv.bz) + "u").set("BZ" + sfx, std::to_string(lv.bz));
+      d.set("BZC" + sfx + "_U", std::to_string(lv.bzC) + "u").set("BZC" + sfx, std::to_string(lv.bzC));
+      d.set("E_INV_SCALE" + sfx, toPrecision(1 / lv.eScale)).set("E_SCALE" + sfx, toPrecision(lv.eScale));
+      d.set("B_SCALE_MUL" + sfx, toPrecision(lv.bScaleMul));
+    };
+    level(levels[l], "");
+    if (l + 1 < levels.size()) level(levels[l + 1], "_COARSE");
+    if (l > 0) level(levels[l - 1], "_FINE");
+    const uint32_t bzd = std::min(levels[0].bz, 16u);
+    d.set("BZ_DESIGN_U", std::to_string(bzd) + "u").set("BZ_DESIGN", std::to_string(bzd));
+    d.set("AE_SCALE", toPrecision(aeScale)).set("AE_INV_SCALE", toPrecision(1 / aeScale));
+    d.set("G_SCALE", toPrecision(gScale())).set("G_INV_SCALE", toPrecision(1 / gScale()));
+    d.set("D_SCALE", toPrecision(dScale())).set("D_INV_SCALE", toPrecision(1 / dScale()));
+    // elasticity constants of the modal element matrix
+    const double nu = o.nu, lam = nu / ((1 + nu) * (1 - 2 * nu)), mu = 1 / (2 * (1 + nu));
+    d.set("K_LAM16", toPrecision(lam / 16)).set("K_2MU16", toPrecision((2 * mu) / 16)).set("K_MU16", toPrecision(mu / 16));
+    d.set("K_B1", toPrecision((lam + 3 * mu) / 48)).set("K_B2", toPrecision(lam / 48)).set("K_S2", toPrecision(mu / 48));
+    d.set("K_XYZ", toPrecision((lam + 4 * mu) / 144)).set("D0_BLK", toPrecision((lam + 4 * mu) / 9)).set("C0_BLK", toPrecision((lam + mu) / 12));
+    return d;
+  }
+
+  wgpu::ComputePipeline pipe(const std::string& name, uint32_t level) {
+    std::string code;
+    try {
+      code = wgsl::source("solver/" + name + ".wgsl", defines(level));
+    } catch (const std::exception& e) {
+      throw std::runtime_error("topopt::Solver: kernel '" + name + "' is not available for this configuration (" + e.what() + ")");
+    }
+    auto it = pipes.find(code);
+    if (it != pipes.end()) return it->second;
+    wgpu::ComputePipeline p = gpu::computePipeline(device, code, name.c_str());
+    sources.push_back({name, code});
+    pipes.emplace(std::move(code), p);
+    return p;
+  }
+
+  // An op: a kernel with its own uniform block (`words`, binding 0), storage buffers at the given bindings,
+  // optional uniform buffers owned by the solver (load, pad) and a dispatch size. Cached by all of these.
+  Op op3D(const std::string& name, uint32_t level, const Words& words, const Binds& binds, uint32_t gx, uint32_t gy, uint32_t gz,
+          const Binds& extraUniforms = {}) {
+    wgpu::ComputePipeline pipeline = pipe(name, level);
+    std::string key = name + '|' + std::to_string(reinterpret_cast<uintptr_t>(pipeline.Get())) + '|';
+    for (const auto& [k, b] : binds) key += std::to_string(k) + ':' + std::to_string(reinterpret_cast<uintptr_t>(b.Get())) + ',';
+    key += '|';
+    for (const auto& [k, b] : extraUniforms) key += std::to_string(k) + ':' + std::to_string(reinterpret_cast<uintptr_t>(b.Get())) + ',';
+    key += '|';
+    std::vector<uint32_t> data((words.size() + 3) / 4 * 4, 0u);
+    for (size_t i = 0; i < words.size(); i++) {
+      const Word& w = words[i];
+      if (w.type == Word::F) { const float fv = float(w.value); std::memcpy(&data[i], &fv, 4); }
+      else if (w.type == Word::I) { const int32_t iv = int32_t(w.value); std::memcpy(&data[i], &iv, 4); }
+      else data[i] = uint32_t(w.value);
+      key += std::to_string(data[i]) + ',';
+    }
+    key += '|' + std::to_string(gx) + ',' + std::to_string(gy) + ',' + std::to_string(gz);
+    auto it = ops.find(key);
+    if (it != ops.end()) return it->second;
+    wgpu::Buffer ub = uniform(data.size() * 4);
+    queue.WriteBuffer(ub, 0, data.data(), data.size() * 4);
+    std::vector<std::pair<uint32_t, gpu::Res>> entries;
+    entries.emplace_back(0, gpu::Res(ub));
+    for (const auto& [k, b] : binds) entries.emplace_back(k, gpu::Res(b));
+    for (const auto& [k, b] : extraUniforms) entries.emplace_back(k, gpu::Res(b));
+    Op o2;
+    o2.pipeline = pipeline;
+    o2.bindGroup = gpu::bindGroupAt(device, pipeline, std::move(entries));
+    o2.wx = gx; o2.wy = gy; o2.wz = gz;
+    ops.emplace(std::move(key), o2);
+    return o2;
+  }
+  // op over `threads` invocations in 1D workgroups of 256, folded into two dispatch dimensions
+  Op opThreads(const std::string& name, uint32_t level, const Words& words, const Binds& binds, uint64_t threads) {
+    const uint64_t nwg = std::max<uint64_t>(1, (threads + 255) / 256);
+    const uint32_t wx = uint32_t(std::min<uint64_t>(nwg, 32768)), wy = ceilDiv(nwg, wx);
+    return op3D(name, level, words, binds, wx, wy, 1);
+  }
+
+  void encode(const wgpu::CommandEncoder& enc, const std::vector<Phase>& phases, const PassTimestamps& ts = nullptr) const {
+    for (const Phase& ph : phases) {
+      wgpu::ComputePassDescriptor d;
+      d.label = ph.name;
+      if (ts) d.timestampWrites = ts(ph.name);
+      wgpu::ComputePassEncoder pass = enc.BeginComputePass(&d);
+      for (const Op& op : ph.ops) {
+        pass.SetPipeline(op.pipeline);
+        pass.SetBindGroup(0, op.bindGroup);
+        if (op.indirect) pass.DispatchWorkgroupsIndirect(op.indirect, op.indirectOffset);
+        else pass.DispatchWorkgroups(op.wx, op.wy, op.wz);
+      }
+      pass.End();
+    }
+  }
+  void submit(const std::vector<Phase>& phases, bool read) {
+    wgpu::CommandEncoder enc = device.CreateCommandEncoder();
+    encode(enc, phases);
+    wgpu::CommandBuffer cb = enc.Finish();
+    queue.Submit(1, &cb);
+    if (read) slotsRb.request(device, S, SL_NSLOTS * 4);
+  }
+
+  // ---------------------------------------------------------------- setup
+  void buildLevels() {
+    uint32_t nex = g.nx, ney = g.ny, nez = g.nz;
+    for (uint32_t l = 0;; l++) {
+      Level lv;
+      lv.l = l; lv.nex = nex; lv.ney = ney; lv.nez = nez;
+      lv.nnx = nex + 1; lv.nny = ney + 1; lv.nnz = nez + 1;
+      lv.nn = uint64_t(lv.nnx) * lv.nny * lv.nnz;
+      lv.ndof = 3 * lv.nn;
+      lv.stride = ceilDiv(lv.nnx, 16) * 16;
+      lv.nPlane = uint64_t(lv.stride) * lv.nny * lv.nnz;
+      lv.nVec = 3 * lv.nPlane;
+      lv.nnzP = ceilDiv(lv.nnz, 2);
+      lv.nPlaneP = uint64_t(lv.stride) * lv.nny * lv.nnzP;
+      lv.nVecP = 3 * lv.nPlaneP;
+      lv.maskStride = ceilDiv(lv.nnx, 8);
+      lv.maskWords = uint64_t(lv.maskStride) * lv.nny * lv.nnz;
+      lv.ne = uint64_t(nex) * ney * nez;
+      lv.neP = uint64_t(nex) * ney * (nez >> 1);
+      lv.bz = nez >= 64 ? 16 : 4;
+      lv.bzC = (l == 0 && nez >= 128) ? 16 : ((nez / 2) >= 32 ? 8 : 4);
+      lv.eScale = pow2Floor(2048.0 / std::max(o.e0 * double(1u << l), 1e-30));
+      lv.bScaleMul = std::ldexp(1.0, -int(l));
+      levels.push_back(lv);
+      if (lv.ndof <= 200 || nex % 2 || ney % 2 || nez % 2) break;  // at most 200 unknowns on the coarsest level
+      nex /= 2; ney /= 2; nez /= 2;
+    }
+    if (levels.back().ndof > 1024)
+      throw std::invalid_argument("topopt::Solver: the grid cannot be coarsened far enough; use sizes divisible by a higher power of 2");
+    // (the fused stiffness pooling writes level 1 in packed form, which the coarsest level does not use)
+    if (levels.size() < 3) throw std::invalid_argument("topopt::Solver: the grid is too small (needs at least three multigrid levels)");
+  }
+
+  void alloc() {
+    const uint64_t Fb = 4;
+    Level& lv0 = levels[0];
+    const size_t L = levels.size() - 1;
+    aeScale = pow2Floor(8.0 * std::sqrt(double(N)));
+    // level-0 displacement (always f32) and PCG vectors (z, p: Z-paired f16; r: f32, so the residual and gate stay exact)
+    for (auto& v : vBufs) v = buf(lv0.nVec * Fb);
+    r = buf(lv0.nVec * Fb);
+    z = buf(lv0.nVecP * Fb);
+    zTmp = buf(lv0.nVecP * Fb);
+    for (auto& p : pBufs) p = buf(lv0.nVecP * Fb);
+    f = buf(16);
+    loadU = uniform(48);
+    padU = uniform(32);
+    const uint32_t zeros[8] = {};
+    queue.WriteBuffer(padU, 0, zeros, sizeof zeros);
+    padMoveU = uniform(64);
+    E = buf(lv0.neP * Fb);
+    K0host = computeK0(o.nu);
+    K0 = buf(576 * Fb);
+    {
+      std::vector<float> k(576);
+      for (size_t i = 0; i < 576; i++) k[i] = float(K0host[i]);
+      queue.WriteBuffer(K0, 0, k.data(), k.size() * 4);
+    }
+    for (size_t l = 0; l <= L; l++) {
+      Level& lv = levels[l];
+      lv.MASK = buf(lv.maskWords * 4);
+      lv.f16E = l < L;
+      lv.f16B = l == 0 ? false : l < L;
+      lv.f16X = l == 0 ? true : l < L;
+      if (l == 0) {
+        lv.E = E;
+      } else {
+        lv.E = buf((lv.f16E ? lv.neP : lv.ne) * Fb);
+        const uint64_t vWords = lv.f16X ? lv.nVecP : lv.nVec;
+        lv.b = buf((lv.f16B ? lv.nVecP : lv.nVec) * Fb);
+        lv.xA = buf(vWords * Fb);
+        if (l < L) lv.xB = buf(vWords * Fb);
+      }
+    }
+    const Level& c = levels[L];
+    Ltri = buf(c.ndof * (c.ndof + 1) / 2 * Fb);
+    // design: phi always stays f32 (the renderer reads it; the line search needs exact values)
+    phi = buf(N * Fb);
+    AE = buf(lv0.neP * Fb);
+    dX = buf(lv0.neP * Fb);
+    dY = buf(lv0.neP * Fb);
+    phiR = buf(N * Fb);
+    // reductions, indirect dispatch and scalar slots
+    const uint32_t bzd = std::min(lv0.bz, 16u);
+    const uint64_t wgNode = uint64_t(ceilDiv(lv0.nnx, 15)) * ceilDiv(lv0.nny, 15) * ceilDiv(lv0.nnz, bzd);
+    const uint64_t wgElem = uint64_t(ceilDiv(lv0.nex, 16)) * ceilDiv(lv0.ney, 16) * ceilDiv(lv0.nez, bzd);
+    const uint64_t wgGradX = uint64_t(ceilDiv(lv0.nex, 256)) * lv0.ney * ceilDiv(lv0.nez, bzd);
+    PART_BIG = buf(std::max<uint64_t>({1024, wgNode, wgElem, wgGradX}) * 16);
+    indBuf = buf(MAX_IND_SLOTS * 16, wgpu::BufferUsage::Indirect);
+    S = buf(SL_NSLOTS * Fb);
+    writeFloats(S, SL_SCALE, {1});
+    writeFloats(S, SL_DOBJ_DIRTY, {1, 0});
+    writeFloats(S, SL_SC_R_CUR, {1, 1, 1, 1, 1, 1, 1});
+  }
+
+  std::vector<uint32_t> packMask(const std::vector<uint8_t>& bits, const Level& lv) const {
+    std::vector<uint32_t> out(lv.maskWords, 0u);
+    for (uint32_t iz = 0; iz < lv.nnz; iz++) for (uint32_t iy = 0; iy < lv.nny; iy++) {
+      const uint64_t rowBase = (uint64_t(iz) * lv.nny + iy) * lv.maskStride, nRow = (uint64_t(iz) * lv.nny + iy) * lv.nnx;
+      for (uint32_t ix = 0; ix < lv.nnx; ix++) out[rowBase + (ix >> 3)] |= uint32_t(bits[nRow + ix]) << ((ix & 7) * 4);
+    }
+    return out;
+  }
+
+  void setScene(std::span<const Support> supports) {
+    const Level& lv0 = levels[0];
+    const uint32_t nx = lv0.nnx, ny = lv0.nny, nz = lv0.nnz;
+    freeBits.assign(lv0.nn, 7);
+    const double e = 1e-9;
+    for (const Support& s : supports) {
+      const auto& q = s.rect;
+      const uint8_t keep = uint8_t((s.fixX ? 0 : 1) | (s.fixY ? 0 : 2) | (s.fixZ ? 0 : 4));
+      auto inside = [&](uint32_t n, uint32_t nel, double lo, double hi) {
+        std::vector<uint32_t> idx;
+        for (uint32_t i = 0; i < n; i++) { const double x = double(i) / nel; if (!(x < lo - e || x > hi + e)) idx.push_back(i); }
+        return idx;
+      };
+      const auto xs = inside(nx, g.nx, q[0], q[3]), ys = inside(ny, g.ny, q[1], q[4]), zs = inside(nz, g.nz, q[2], q[5]);
+      for (uint32_t iz : zs) for (uint32_t iy : ys) for (uint32_t ix : xs) freeBits[(uint64_t(iz) * ny + iy) * nx + ix] &= keep;
+    }
+    {
+      const auto m = packMask(freeBits, lv0);
+      queue.WriteBuffer(lv0.MASK, 0, m.data(), m.size() * 4);
+    }
+    std::vector<uint8_t> prev = freeBits;
+    for (size_t l = 1; l < levels.size(); l++) {  // coarse masks by injection
+      const Level &c = levels[l], &fl = levels[l - 1];
+      std::vector<uint8_t> m(c.nn);
+      for (uint32_t K = 0; K < c.nnz; K++) for (uint32_t J = 0; J < c.nny; J++) for (uint32_t I2 = 0; I2 < c.nnx; I2++)
+        m[(uint64_t(K) * c.nny + J) * c.nnx + I2] = prev[(uint64_t(2 * K) * fl.nny + 2 * J) * fl.nnx + 2 * I2];
+      const auto packed = packMask(m, c);
+      queue.WriteBuffer(c.MASK, 0, packed.data(), packed.size() * 4);
+      prev = std::move(m);
+    }
+    writeFloats(S, SL_STATE + 48, {1, 0, 0});
+    writeFloats(S, SL_SCALE, {1});
+    haveScene = true;
+  }
+
+  void initDynScalesFromFy(double fy) {
+    const double absFy = std::max(std::fabs(fy), 1e-20);
+    const float scR0 = float(pow2Floor(std::min(1e16, std::max(1e-16, 4.0 / absFy))));
+    const float scZ0 = float(pow2Floor(std::min(1e16, std::max(1e-16, 4.0 / (absFy * 16.0)))));
+    writeFloats(S, SL_SC_R_CUR, {scR0, scZ0, scZ0, scR0, scZ0, scR0, scZ0});
+  }
+
+  void setLoad(const Load& ld) {
+    if (!haveScene) throw std::logic_error("topopt::Solver: call setScene before setLoad");
+    load = ld;
+    const double nelx = g.nx, nely = g.ny, nelz = g.nz;
+    const int64_t nx = g.nx + 1, ny = g.ny + 1, nz = g.nz + 1;
+    auto cl = [](double v, int64_t n) { return int64_t(std::min(double(n - 1), std::max(0.0, v))); };
+    const int64_t iy = cl(jsnum::round(ld.cy * nely), ny);
+    const double hw = ld.w * nelx / 2;
+    const int64_t ix0 = cl(jsnum::round(ld.cx * nelx - hw), nx), ix1 = cl(std::max(double(ix0), jsnum::round(ld.cx * nelx + hw)), nx);
+    const double hz = ld.wz >= 0 ? ld.wz * nelz / 2 : hw;
+    const int64_t iz0 = cl(jsnum::round(ld.cz * nelz - hz), nz), iz1 = cl(std::max(double(iz0), jsnum::round(ld.cz * nelz + hz)), nz);
+    const double cnt = double((ix1 - ix0 + 1) * (iz1 - iz0 + 1)), fy = -ld.F / cnt;
+    lastFy = fy;
+    double ff = 0;
+    for (int64_t iz = iz0; iz <= iz1; iz++) for (int64_t ix = ix0; ix <= ix1; ix++)
+      ff += double((freeBits[size_t((iz * ny + iy) * nx + ix)] >> 1) & 1) * fy * fy;
+    fNorm = std::sqrt(ff);
+    uint32_t lu[12] = {uint32_t(nx), uint32_t(ny), uint32_t(nz), uint32_t(iy), uint32_t(ix0), uint32_t(ix1), uint32_t(iz0), uint32_t(iz1), 0, 0, 0, 0};
+    const float fyf = float(fy);
+    std::memcpy(&lu[8], &fyf, 4);
+    queue.WriteBuffer(loadU, 0, lu, sizeof lu);
+    writeFloats(S, SL_FF, {float(ff)});
+    writeFloats(S, SL_STATE + 48, {1, 0, 0});
+    writeFloats(S, SL_SCALE, {1});
+    initDynScalesFromFy(fy);
+    patch = Patch{uint32_t(ix0), uint32_t(ix1), uint32_t(iy), uint32_t(iz0), uint32_t(iz1)};
+    haveLoad = true;
+    updateLoadPad();
+    if (useLoadPad() && phase == InitPhase::Ready && iter > 0) {
+      // the pad follows the load: recorded at the start of the next update (see encodeStep)
+      padMovePending = true;
+      writeFloats(S, SL_DOBJ_DIRTY, {1});
+    }
+  }
+
+  void updateLoadPad() {
+    const int64_t pad = std::max<int64_t>(0, int64_t(jsnum::round(double(o.loadPad))));
+    if (!pad || !patch) {
+      padBox.reset();
+      const uint32_t zeros[8] = {};
+      queue.WriteBuffer(padU, 0, zeros, sizeof zeros);
+      return;
+    }
+    const int64_t nelx = g.nx, nely = g.ny, nelz = g.nz, iy = patch->iy;
+    const int64_t x0 = std::min<int64_t>(patch->ix0, nelx - 1), x1 = std::max(x0, std::min<int64_t>(int64_t(patch->ix1) - 1, nelx - 1));
+    const int64_t z0 = std::min<int64_t>(patch->iz0, nelz - 1), z1 = std::max(z0, std::min<int64_t>(int64_t(patch->iz1) - 1, nelz - 1));
+    int64_t y0, y1;
+    if (iy >= nely) { y1 = nely - 1; y0 = std::max<int64_t>(0, nely - pad); }
+    else if (iy <= 0) { y0 = 0; y1 = std::min(nely - 1, pad - 1); }
+    else {
+      y0 = std::max<int64_t>(0, iy - (pad + 1) / 2);
+      y1 = std::min(nely - 1, y0 + pad - 1);
+      y0 = std::max<int64_t>(0, y1 - pad + 1);
+    }
+    padBox = Box{uint32_t(x0), uint32_t(x1), uint32_t(y0), uint32_t(y1), uint32_t(z0), uint32_t(z1)};
+    const uint32_t pu[8] = {uint32_t(x0), uint32_t(x1), uint32_t(y0), uint32_t(y1), uint32_t(z0), uint32_t(z1), 1, 0};
+    queue.WriteBuffer(padU, 0, pu, sizeof pu);
+  }
+
+  // restore the design under the previous pad, save the design under the new one and make it solid
+  Ops opMovePad() {
+    const uint64_t pad = uint64_t(std::max<int64_t>(1, int64_t(jsnum::round(double(o.loadPad)))));
+    const uint64_t cap = uint64_t(g.nx) * g.nz * pad;
+    if (!padSave || padSaveCap < cap) {
+      if (padSave) padSave.Destroy();
+      padSave = buf(cap * 4);
+      padSaveCap = cap;
+    }
+    uint32_t boxes[16] = {};
+    auto put = [&](int at, const std::optional<Box>& b) {
+      if (!b) return;
+      const uint32_t v[8] = {b->x0, b->x1, b->y0, b->y1, b->z0, b->z1, 1, 0};
+      std::copy(v, v + 8, boxes + at);
+    };
+    put(0, padPrev);
+    put(8, padBox);
+    queue.WriteBuffer(padMoveU, 0, boxes, sizeof boxes);
+    padPrev = padBox;
+    const uint64_t nwg = std::max<uint64_t>(1, (cap + 255) / 256);
+    const uint32_t wx = uint32_t(std::min<uint64_t>(nwg, 32768)), wy = ceilDiv(nwg, wx);
+    Ops out;
+    for (const char* m : {"restore", "save"})
+      out.push_back(op3D(std::string("padmove_") + m, 0, dpWords(), {{1, phi}, {2, padSave}}, wx, wy, 1, {{9, padMoveU}}));
+    return out;
+  }
+
+  // ---------------------------------------------------------------- uniform words
+  Words gridWords(const Level& lv) const {
+    return {U(lv.nex), U(lv.ney), U(lv.nez), U(lv.nnx), U(lv.nny), U(lv.nnz), U(lv.stride), U(double(lv.nPlane))};
+  }
+  // gate: the design moves only while r.z (the energy-norm error^2 of the state) <= gateEnergy * f.v
+  struct Gate { uint32_t slot; double max; uint32_t ffSlot; };
+  Gate gate() const { return {SL_STATE, o.gateEnergy, SL_STATS}; }
+  Words dpWords(uint32_t sbase = 0) const {
+    const auto& s = o.mmSteps;
+    const Gate gt = gate();
+    return {U(g.nx), U(g.ny), U(g.nz), U(double(N)),
+            F(o.emin), F(o.e0), F(o.volPenalty / double(N)), F(o.gamma / (SIGMA * g.ny * g.ny)),
+            F(o.eps), F(o.mmMove), U(sbase), F(s[0]),
+            F(s[1]), F(s[2]), F(s[3]), U(gt.slot),
+            F(gt.max), U(gt.ffSlot), F(o.scaleMax), U(0)};
+  }
+
+  // ---------------------------------------------------------------- state kernels
+  // matvec: Y = K X.  resid: Y = B - K X (B = f: the analytic patch load), optionally with the first smoothing
+  // sweep on Y written to zTmpOut in the same pass.
+  Op opMat(uint32_t l, bool resid, const wgpu::Buffer& X, const wgpu::Buffer& Y, const wgpu::Buffer& B, const MatOpts& m = {}) {
+    const Level& lv = levels[l];
+    const bool analyticLoad = resid && l == 0 && B.Get() == f.Get();
+    const bool doJac0 = resid && bool(m.zTmpOut);
+    const bool yF16 = false;
+    const bool bF16 = resid && !analyticLoad && lv.f16B;
+    const bool zF16 = doJac0 && lv.f16X;
+    const bool usesS = m.f16X || yF16 || bF16 || zF16;
+    Binds binds{{1, X}, {2, Y}, {4, lv.E}, {5, lv.MASK}};
+    if (resid && !analyticLoad) binds.emplace_back(3, B);
+    if (usesS) binds.emplace_back(6, S);
+    if (doJac0) binds.emplace_back(7, m.zTmpOut);
+    Binds extra;
+    if (analyticLoad) extra.emplace_back(9, loadU);
+    Words words = gridWords(lv);
+    for (const Word& w : {F(m.omega0), U(0), U(0), U(0)}) words.push_back(w);
+    const std::string name = std::string(resid ? "resid" : "matvec") + (analyticLoad ? "_L" : "_B") + "_j" + (doJac0 ? "1" : "0") + "_x" +
+                             (m.f16X ? "1" : "0") + "_y" + (yF16 ? "1" : "0") + "_b" + (bF16 ? "1" : "0") + "_z" + (zF16 ? "1" : "0") + "_e" +
+                             (lv.f16E ? "1" : "0") + "_s" + std::to_string(m.scXSlot) + "_" + std::to_string(m.scYSlot);
+    return op3D(name, l, words, binds, ceilDiv(lv.nnx, 15), ceilDiv(lv.nny, 15), ceilDiv(lv.nnz, lv.bz), extra);
+  }
+
+  // first smoothing sweep from zero: Y = omega * blockdiag^-1 B
+  Op opJac0(uint32_t l, const wgpu::Buffer& B, const wgpu::Buffer& Y, double omega) {
+    const Level& lv = levels[l];
+    const bool usesPairZ = lv.f16B || lv.f16X;
+    Words words = gridWords(lv);
+    for (const Word& w : {F(omega), U(0), U(0), U(0), F(0), U(0), U(0), U(0)}) words.push_back(w);
+    Binds binds{{1, B}, {2, lv.E}, {3, lv.MASK}, {4, Y}};
+    if (usesPairZ) binds.emplace_back(5, S);
+    const std::string name = std::string("jac0_b") + (lv.f16B ? "1" : "0") + "_y" + (lv.f16X ? "1" : "0") + "_e" + (lv.f16E ? "1" : "0");
+    return op3D(name, l, words, binds, ceilDiv(lv.nnx, 16), ceilDiv(lv.nny, 16), usesPairZ ? lv.nnzP : lv.nnz);
+  }
+
+  // block-Jacobi sweep Y = X + omega * blockdiag^-1 (B - K X), optionally after adding the prolonged coarse
+  // correction xc, optionally with the dot products r.z and r.r of the result
+  void opBlkJacobi(Ops& out, uint32_t l, const wgpu::Buffer& X, const wgpu::Buffer& B, const wgpu::Buffer& Y, double omega, const JacOpts& j = {}) {
+    const Level& lv = levels[l];
+    const bool doProlong = bool(j.xc);
+    const Level* lc = doProlong ? &levels[l + 1] : nullptr;
+    const bool f16X = lv.f16X, f16B = lv.f16B, f16Y = lv.f16X, f16XC = doProlong && lc->f16X, f16E = lv.f16E;
+    const bool usesS = f16X || f16B || f16Y || f16XC;
+    Words words = gridWords(lv);
+    for (const Word& w : {F(omega), U(lc ? lc->nny : 0), U(lc ? lc->stride : 0), U(lc ? double(lc->nPlane) : 0), F(0), U(lc ? lc->nnz : 0), U(0), U(0)})
+      words.push_back(w);
+    Binds binds{{2, B}, {3, lv.E}, {4, lv.MASK}, {5, Y}, {1, X}};
+    if (doProlong) binds.emplace_back(6, j.xc);
+    if (j.doDotRZ) binds.emplace_back(7, PART_BIG);
+    if (usesS) binds.emplace_back(8, S);
+    const uint32_t gx = ceilDiv(lv.nnx, 15), gy = ceilDiv(lv.nny, 15), gz = ceilDiv(lv.nnz, lv.bz);
+    const std::string name = std::string("bjac_X_") + (doProlong ? "P" : "N") + "_" + (j.doDotRZ ? "D" : "N") + "_f" + (f16X ? "1" : "0") +
+                             (f16B ? "1" : "0") + (f16Y ? "1" : "0") + (f16XC ? "1" : "0") + (f16E ? "1" : "0");
+    out.push_back(op3D(name, l, words, binds, gx, gy, gz));
+    if (j.doDotRZ)
+      out.push_back(op3D("redvc", 0, {U(double(gx) * gy * gz), I(j.sRZ), I(j.sRR), U(j.updateScales ? 1 : 0)}, {{1, PART_BIG}, {2, S}}, 1, 1, 1));
+  }
+
+  // BC = restriction of (B - K X) to the next level
+  Op opResidRestrict(uint32_t lf, const wgpu::Buffer& X, const wgpu::Buffer& B, const wgpu::Buffer& BC) {
+    const Level &fl = levels[lf], &c = levels[lf + 1];
+    const bool f16X = fl.f16X, f16B = fl.f16B, f16BC = c.f16B, f16E = fl.f16E;
+    const bool usesS = f16X || f16B || f16BC;
+    Words words = gridWords(fl);
+    for (const Word& w : {U(c.nnx), U(c.nny), U(c.nnz), U(c.stride), U(double(c.nPlane)), F(0), U(0), U(0)}) words.push_back(w);
+    Binds binds{{2, B}, {3, fl.E}, {4, fl.MASK}, {5, c.MASK}, {6, BC}, {1, X}};
+    if (usesS) binds.emplace_back(7, S);
+    const std::string name = std::string("resrest_X_f") + (f16X ? "1" : "0") + (f16B ? "1" : "0") + (f16BC ? "1" : "0") + (f16E ? "1" : "0");
+    return op3D(name, lf, words, binds, ceilDiv(c.nnx, 7), ceilDiv(c.nny, 7), ceilDiv(c.nnz, fl.bzC));
+  }
+
+  Op opReduceFinalFast(uint64_t nparts, std::array<int, 4> slots) {
+    return op3D("redfin", 0, {U(double(nparts)), I(slots[0]), I(slots[1]), I(slots[2]), I(slots[3]), U(0), U(0), U(0)}, {{1, PART_BIG}, {2, S}}, 1, 1, 1);
+  }
+  Op opCommitScales(uint32_t mode) { return op3D("commitsc", 0, {U(mode), U(0), U(0), U(0)}, {{1, S}}, 1, 1, 1); }
+
+  std::array<uint32_t, 3> elemGroups() const {
+    const Level& lv = levels[0];
+    return {ceilDiv(lv.nex, 16), ceilDiv(lv.ney, 16), ceilDiv(lv.nez, lv.bz)};
+  }
+
+  // slot <- Z . K Z (Z is a Z-paired f16 vector)
+  void opEnergyDot(Ops& out, const wgpu::Buffer& Z, int slot) {
+    const Level& lv = levels[0];
+    const auto gr = elemGroups();
+    const std::string name = std::string("edot_z1_e") + (lv.f16E ? "1" : "0") + "_s" + std::to_string(SL_SC_Z_CUR);
+    out.push_back(op3D(name, 0, gridWords(lv), {{1, Z}, {2, lv.E}, {3, lv.MASK}, {4, PART_BIG}, {5, S}}, gr[0], gr[1], gr[2]));
+    out.push_back(opReduceFinalFast(uint64_t(gr[0]) * gr[1] * gr[2], {slot, -1, -1, -1}));
+  }
+
+  // pOut = z + beta pIn (beta from the carried r.z), with p.Kp and p.r of the new direction
+  void opCgEnergyDot(Ops& out, const wgpu::Buffer& pIn, const wgpu::Buffer& pOut, uint32_t sCurRZ, uint32_t sPrevRZ, uint32_t sPrevOpen, uint32_t sPQ, uint32_t sPR) {
+    const Level& lv = levels[0];
+    const auto gr = elemGroups();
+    Words words = gridWords(lv);
+    for (const Word& w : {U(sCurRZ), U(sPrevRZ), U(sPrevOpen), U(0)}) words.push_back(w);
+    const std::string name = std::string("cgedot_f110") + (lv.f16E ? "1" : "0");
+    out.push_back(op3D(name, 0, words, {{1, z}, {2, pIn}, {3, r}, {4, lv.E}, {5, lv.MASK}, {6, S}, {7, pOut}, {8, PART_BIG}}, gr[0], gr[1], gr[2]));
+    out.push_back(op3D("redcge", 0, {U(double(gr[0]) * gr[1] * gr[2]), U(sPQ), U(sPR), U(sCurRZ), U(sPrevRZ), U(sPrevOpen), U(0), U(0)},
+                       {{1, PART_BIG}, {2, S}}, 1, 1, 1));
+  }
+
+  // pBuf = z + beta pBuf in place, with p.r
+  void opCgXpbyDot(Ops& out, uint32_t sCurRZ, uint32_t sPrevRZ, uint32_t sPrevOpen, uint32_t sPR, const wgpu::Buffer& pBuf) {
+    const Level& lv = levels[0];
+    const uint64_t n = lv.nVecP;
+    const uint32_t nparts = uint32_t(std::min<uint64_t>(MAX_PARTS, std::max<uint64_t>(1, (n + 255) / 256)));
+    const Words words{U(double(n)), U(sCurRZ), U(sPrevRZ), U(sPrevOpen), U(lv.nny), U(lv.nnz), U(lv.stride), U(double(lv.nPlane))};
+    out.push_back(op3D("cgxpby_f110", 0, words, {{1, S}, {2, pBuf}, {3, z}, {4, r}, {5, PART_BIG}}, nparts, 1, 1));
+    out.push_back(opReduceFinalFast(nparts, {int(sPR), -1, -1, -1}));
+  }
+
+  // doUpdate: vOut = vIn + alpha Z. Always: the element energies AE of the result (the design gradient's source) and
+  // the statistics f.v, r.v, |r|^2; the final reduction also judges the gate and commits the f16 scales.
+  void opVUpdateAEStats(Ops& out, const wgpu::Buffer& vIn, const wgpu::Buffer& Z, const wgpu::Buffer& vOut, uint32_t sRZ, uint32_t sPQ,
+                        uint32_t statsBase, uint32_t rrSlot, bool doUpdate, const CgMeta& cg) {
+    const Level& lv = levels[0];
+    const auto gr = elemGroups();
+    Words words = gridWords(lv);
+    for (const Word& w : {U(sRZ), U(sPQ), F(1 / (haveCref && Cref != 0 ? Cref : 1.0)), U(0)}) words.push_back(w);
+    Binds binds{{1, vIn}, {3, lv.E}, {4, lv.MASK}, {7, AE}, {8, PART_BIG}};
+    if (doUpdate) { binds.emplace_back(2, Z); binds.emplace_back(5, S); binds.emplace_back(6, vOut); }
+    const std::string name = std::string("vupdae_") + (doUpdate ? "U_z1" : "E_z0") + "_e" + (lv.f16E ? "1" : "0") + "_a1";
+    out.push_back(op3D(name, 0, words, binds, gr[0], gr[1], gr[2], {{9, loadU}}));
+    const Gate gt = gate();
+    out.push_back(op3D("redstats", 0,
+                       {U(double(gr[0]) * gr[1] * gr[2]), U(statsBase), U(rrSlot), U(gt.slot), U(gt.ffSlot), F(gt.max), U(cg.sPrevOpen), U(cg.sPrevRZ),
+                        U(cg.sPR), U(1), U(0), U(0)},
+                       {{1, PART_BIG}, {2, S}}, 1, 1, 1));
+  }
+
+  uint32_t nodalGroups() const { return uint32_t(std::min<uint64_t>(4096, std::max<uint64_t>(1, (levels[0].nVecP + 255) / 256))); }
+  Words nodalWords() const {
+    const Level& lv = levels[0];
+    return {U(lv.nny), U(lv.nnz), U(lv.stride), U(double(lv.nPlane))};
+  }
+  // Y (f16) = X (f16)
+  Op opNodalCopy(const wgpu::Buffer& Y, const wgpu::Buffer& X) {
+    return op3D("ncopy_1_1_" + std::to_string(SL_SC_Z_CUR) + "_" + std::to_string(SL_SC_Z_CUR), 0, nodalWords(), {{1, Y}, {2, X}, {3, S}}, nodalGroups(), 1, 1);
+  }
+  // slot <- A (f16, scale SC_P_IN) . B (f32)
+  void opNodalDot(Ops& out, const wgpu::Buffer& A, const wgpu::Buffer& B, int slot) {
+    const uint32_t nparts = uint32_t(std::min<uint64_t>(MAX_PARTS, std::max<uint64_t>(1, (levels[0].nVecP + 255) / 256)));
+    out.push_back(op3D("ndot_1_0_" + std::to_string(SL_SC_P_IN) + "_" + std::to_string(SL_SC_Z_CUR), 0, nodalWords(), {{1, A}, {2, B}, {3, PART_BIG}, {4, S}}, nparts, 1, 1));
+    out.push_back(opReduceFinalFast(nparts, {slot, -1, -1, -1}));
+  }
+  // axpy: Y (f32) += sgn * S[sNum] / S[sDen] * X (f16, scale SC_P_IN).  xpby: Y (f16) = X (f16) + S[sNum] / S[sDen] * Y
+  Op opNodalAxpyXpby(bool xpby, const wgpu::Buffer& Y, const wgpu::Buffer& X, uint32_t sNum, uint32_t sDen, double sgn) {
+    Words words = nodalWords();
+    for (const Word& w : {U(sNum), U(sDen), F(sgn), U(0)}) words.push_back(w);
+    const std::string name = xpby ? "nxpby_1_1_" + std::to_string(SL_SC_P_IN) + "_" + std::to_string(SL_SC_Z_CUR) + "_" + std::to_string(SL_SC_Z_CUR)
+                                  : "naxpy_0_1_" + std::to_string(SL_SC_P_IN) + "_" + std::to_string(SL_SC_Z_CUR) + "_" + std::to_string(SL_SC_P_IN);
+    return op3D(name, 0, words, {{1, S}, {2, Y}, {3, X}}, nodalGroups(), 1, 1);
+  }
+  // plain f32 vector kernels: Y += c * S[ia] / S[id] * X (axpy), Y = X (copy)
+  Op vec(bool copy, const wgpu::Buffer& Y, const wgpu::Buffer& X, uint64_t n, double c = 1, int ia = -1, int ib = -1, int id = -1) {
+    return opThreads(copy ? "veccopy" : "vecaxpy", 0, {U(double(n)), F(c), I(ia), I(ib), I(id)}, {{1, S}, {2, Y}, {3, X}}, n);
+  }
+  // Y (f32) += S[sNum] / S[sDen] * X (f16)
+  Op opSoaAxpy(const wgpu::Buffer& Y, const wgpu::Buffer& X, uint32_t sNum, uint32_t sDen) {
+    Words words = nodalWords();
+    for (const Word& w : {U(sNum), U(sDen), U(0), U(0)}) words.push_back(w);
+    return op3D("soaaxpy_1", 0, words, {{1, S}, {2, Y}, {3, X}}, nodalGroups(), 1, 1);
+  }
+
+  // element stiffness of level lc: mean of its 8 children
+  Op opPoolE(uint32_t lc) {
+    const Level &c = levels[lc], &fl = levels[lc - 1];
+    const std::string name = std::string("poolE_f") + (fl.f16E ? "1" : "0") + "_c" + (c.f16E ? "1" : "0");
+    return opThreads(name, lc, {U(c.nex), U(c.ney), U(c.nez), U(double(c.ne))}, {{1, fl.E}, {2, c.E}}, c.f16E ? c.neP : c.ne);
+  }
+  Op interpOp() { return opThreads("interpE16", 0, dpWords(), {{1, phi}, {2, E}}, levels[0].neP); }
+  Words coarseWords() const {
+    const Level& c = levels.back();
+    return {U(c.nex), U(c.ney), U(c.nez), U(double(c.ndof)), U(c.nnx), U(c.nny), U(c.stride), U(double(c.nPlane))};
+  }
+  Op opCoarseFactor() {
+    const Level& c = levels.back();
+    return op3D("cfactor", uint32_t(levels.size() - 1), coarseWords(), {{1, Ltri}, {2, c.E}, {3, K0}, {4, c.MASK}}, 1, 1, 1);
+  }
+  Op opCoarseSolve(const wgpu::Buffer& B, const wgpu::Buffer& X) {
+    return op3D("csolve", uint32_t(levels.size() - 1), coarseWords(), {{1, Ltri}, {2, B}, {3, X}, {4, levels.back().MASK}}, 1, 1, 1);
+  }
+  Ops hierarchyOps(bool skipPool1) {
+    Ops out;
+    for (uint32_t l = skipPool1 ? 2 : 1; l < levels.size(); l++) out.push_back(opPoolE(l));
+    out.push_back(opCoarseFactor());
+    return out;
+  }
+
+  // Symmetric V-cycle out = M^-1 rhs: pre-smoothing from zero (level 0: one block-Jacobi sweep, coarse levels: two
+  // Chebyshev sweeps), fused residual + restriction, exact solve on the coarsest level, prolongation fused into the
+  // first post-smoothing sweep. skipL0Jac0: the residual kernel already wrote the first sweep on level 0 into zTmp.
+  void vcycleOps(Ops& out, const wgpu::Buffer& rhs, const wgpu::Buffer& dst, const VcOpts& v) {
+    const uint32_t L = uint32_t(levels.size() - 1);
+    std::function<wgpu::Buffer(uint32_t, const wgpu::Buffer&)> rec = [&](uint32_t l, const wgpu::Buffer& b) -> wgpu::Buffer {
+      Level& lv = levels[l];
+      if (l == L) {
+        out.push_back(opCoarseSolve(b, lv.xA));
+        return lv.xA;
+      }
+      const int deg = l == 0 ? CHEB_DEG0 : CHEB_DEGC;
+      const double* preW = deg == 1 ? &w1 : preW2;
+      const double* postW = deg == 1 ? &w1 : postW2;
+      const wgpu::Buffer bufs[2] = {l == 0 ? dst : lv.xA, l == 0 ? zTmp : lv.xB};
+      const wgpu::Buffer nb = levels[l + 1].b;
+      int cur = 1;
+      if (!(l == 0 && v.skipL0Jac0)) out.push_back(opJac0(l, b, bufs[cur], preW[0]));
+      for (int s = 1; s < deg; s++) {
+        opBlkJacobi(out, l, bufs[cur], b, bufs[1 - cur], preW[s]);
+        cur = 1 - cur;
+      }
+      out.push_back(opResidRestrict(l, bufs[cur], b, nb));
+      const wgpu::Buffer xc = rec(l + 1, nb);
+      for (int s = 0; s < deg; s++) {
+        JacOpts j;
+        if (s == 0) j.xc = xc;
+        j.doDotRZ = l == 0 && s == deg - 1 && v.doDotRZ;
+        j.sRZ = v.sRZ; j.sRR = v.sRR; j.updateScales = true;
+        opBlkJacobi(out, l, bufs[cur], b, bufs[1 - cur], postW[s], j);
+        cur = 1 - cur;
+      }
+      if (cur != 0) throw std::logic_error("topopt::Solver: V-cycle parity");
+      return bufs[0];
+    };
+    rec(0, rhs);
+  }
+
+  // ---------------------------------------------------------------- design kernels
+  std::array<uint32_t, 3> designGroups() const {
+    const Level& lv = levels[0];
+    return {ceilDiv(lv.nex, 16), ceilDiv(lv.ney, 16), ceilDiv(lv.nez, std::min(lv.bz, 16u))};
+  }
+  Binds padUniform(bool use) const { return use ? Binds{{8, padU}} : Binds{}; }
+
+  // OUT = objective gradient, smoothed along x; also the objective's volume and perimeter sums
+  void opGradBlurX(Ops& out, const wgpu::Buffer& OUT) {
+    const Level& lv = levels[0];
+    const bool usePad = useLoadPad();
+    const uint32_t gx = ceilDiv(lv.nex, 256), gy = lv.ney, gz = ceilDiv(lv.nez, std::min(lv.bz, 16u));
+    const std::string name = std::string("gradbx_pd") + (usePad ? "1" : "0") + "_o1_a1_d1";
+    out.push_back(op3D(name, 0, dpWords(), {{1, phi}, {2, AE}, {3, OUT}, {5, PART_BIG}}, gx, gy, gz, padUniform(usePad)));
+    out.push_back(opReduceFinalFast(uint64_t(gx) * gy * gz, {int(SL_STATS) + 3, int(SL_STATS) + 4, int(SL_STATS) + 5, int(SL_STATS) + 6}));
+  }
+  // one pass of the wide separable smoothing along `axis`; fuseScale: also apply the trust-region scaling
+  Op opBlur1dWide(int axis, const wgpu::Buffer& X, const wgpu::Buffer& Y, bool fuseScale = false, bool applyPadMask = false) {
+    const Level& lv = levels[0];
+    const bool usePad = applyPadMask && useLoadPad() && axis == 2 && !fuseScale;
+    const uint32_t tile = 64;
+    uint32_t gx, gy, gz;
+    if (axis == 0) { gx = ceilDiv(lv.nex, 256); gy = lv.ney; gz = lv.nez >> 1; }
+    else if (axis == 1) { gx = ceilDiv(lv.nex, 32); gy = ceilDiv(lv.ney, tile); gz = lv.nez >> 1; }
+    else { gx = ceilDiv(lv.nex, 32); gy = lv.ney; gz = ceilDiv(lv.nez, tile); }
+    Words words = dpWords();
+    if (fuseScale) words[MV_WORD] = F(o.sdsTau);
+    Binds binds{{1, X}, {2, Y}};
+    if (fuseScale) binds.emplace_back(3, phi);
+    const std::string name = "blur" + std::to_string(axis) + "_sc" + (fuseScale ? "1" : "0") + "_pd" + (usePad ? "1" : "0") + "_d1";
+    return op3D(name, 0, words, binds, gx, gy, gz, padUniform(usePad));
+  }
+  // objective change of the four trial steps along D, then the choice among them
+  void opMmEvalSelect(Ops& out, const wgpu::Buffer& D, uint32_t sb) {
+    const auto gr = designGroups();
+    out.push_back(op3D("mmevald_a1_d1", 0, dpWords(sb), {{1, phi}, {2, AE}, {3, D}, {4, S}, {5, PART_BIG}}, gr[0], gr[1], gr[2]));
+    Words fw = dpWords(sb);
+    fw[NPARTS_WORD] = U(double(gr[0]) * gr[1] * gr[2]);
+    out.push_back(op3D("mmselfin", 0, fw, {{1, PART_BIG}, {2, S}}, 1, 1, 1));
+  }
+  // take the chosen step, one Jacobi relaxation of the phase-field terms, new element stiffness and its first pooling
+  Op opSelectRelaxInterp(const wgpu::Buffer& D, uint32_t sb) {
+    const bool usePad = useLoadPad();
+    const auto gr = designGroups();
+    const std::string name = std::string("sri_jacobi_st1_e1_p11_pd") + (usePad ? "1" : "0") + "_a1_d1_fe1";
+    return op3D(name, 0, dpWords(sb), {{1, phi}, {2, AE}, {4, S}, {3, D}, {5, phiR}, {6, E}, {7, levels[1].E}}, gr[0], gr[1], gr[2], padUniform(usePad));
+  }
+  // volume and perimeter sums of the objective
+  void opDobjFast(Ops& out, uint32_t base) {
+    const auto gr = designGroups();
+    out.push_back(op3D("dobj", 0, dpWords(), {{1, phi}, {2, PART_BIG}}, gr[0], gr[1], gr[2]));
+    out.push_back(opReduceFinalFast(uint64_t(gr[0]) * gr[1] * gr[2], {int(base) + 3, int(base) + 4, int(base) + 5, int(base) + 6}));
+  }
+  // f.x, r.x, |r|^2 and the objective sums
+  void statsOps(Ops& out, const wgpu::Buffer& X, const wgpu::Buffer& R, uint32_t base) {
+    const Level& lv = levels[0];
+    const uint32_t nparts = uint32_t(std::min<uint64_t>(MAX_PARTS, std::max<uint64_t>(1, (lv.nn + 255) / 256)));
+    out.push_back(op3D("soastats_r0", 0, gridWords(lv), {{1, PART_BIG}, {2, X}, {3, R}, {4, lv.MASK}}, nparts, 1, 1, {{9, loadU}}));
+    out.push_back(opReduceFinalFast(nparts, {int(base), int(base) + 1, int(base) + 2, -1}));
+    opDobjFast(out, base);
+  }
+
+  // ---------------------------------------------------------------- initialization (tight solve for Cref)
+  MatOpts residJac0() { MatOpts m; m.zTmpOut = zTmp; m.omega0 = w1; return m; }
+
+  void startInit() {
+    if (!haveScene || !haveLoad) throw std::logic_error("topopt::Solver: call setScene and setLoad before init");
+    phase = InitPhase::Tight;
+    reinit = false;
+    padMovePending = false;
+    // phi = phi0 (in pieces: no need for a host copy of the whole field), zero displacement
+    {
+      const std::vector<float> chunk(1 << 18, float(o.phi0));
+      for (uint64_t at = 0; at < N; at += chunk.size()) queue.WriteBuffer(phi, at * 4, chunk.data(), std::min<uint64_t>(chunk.size(), N - at) * 4);
+      writeFloats(S, SL_DOBJ_DIRTY, {1});
+      wgpu::CommandEncoder enc = device.CreateCommandEncoder();
+      for (auto& v : vBufs) enc.ClearBuffer(v);
+      wgpu::CommandBuffer cb = enc.Finish();
+      queue.Submit(1, &cb);
+    }
+    vIdx = 0;
+    writeFloats(S, SL_SCALE, {1});
+    writeFloats(S, SL_STATE + 48, {1, 0, 0});
+    initDynScalesFromFy(lastFy);
+    updateLoadPad();
+    padPrev.reset();  // phi was just re-initialized: nothing to restore
+    if (useLoadPad()) {
+      submit({{"pad", opMovePad()}}, false);
+      // under the initial pad there was never any design (only the uniform start value): moving away leaves void
+      wgpu::CommandEncoder enc = device.CreateCommandEncoder();
+      enc.ClearBuffer(padSave);
+      wgpu::CommandBuffer cb = enc.Finish();
+      queue.Submit(1, &cb);
+    }
+    {  // element stiffness of all levels and the coarse factorization
+      Ops hier{interpOp()};
+      for (const Op& op : hierarchyOps(false)) hier.push_back(op);
+      submit({{"hier", hier}}, false);
+    }
+    // preconditioned CG to a relative residual of 1e-6 (at most 400 iterations), two iterations per batch
+    const wgpu::Buffer &X = vBufs[vIdx], &Q = vBufs[1 - vIdx], &R = r, &P = pBufs[0], &Z = z;
+    const uint32_t base = SL_TIGHT;
+    Ops init;
+    init.push_back(opCommitScales(8));  // start from the open scales
+    init.push_back(opMat(0, true, X, R, f, residJac0()));
+    vcycleOps(init, R, Z, {true, int(base) + 1, int(base) + 4, true});
+    init.push_back(opNodalCopy(P, Z));
+    init.push_back(opCommitScales(1));  // SC_P_IN = SC_Z_CUR
+    tightBatch.clear();
+    for (int j = 0; j < 2; j++) {
+      const uint32_t cur = base + 1 + j, nxt = base + 1 + (1 - j), pq = base + 3;
+      MatOpts mv; mv.f16X = true; mv.scXSlot = SL_SC_P_IN;
+      tightBatch.push_back(opMat(0, false, P, Q, nullptr, mv));
+      opNodalDot(tightBatch, P, Q, int(pq));
+      tightBatch.push_back(opNodalAxpyXpby(false, X, P, cur, pq, 1));
+      tightBatch.push_back(vec(false, R, Q, levels[0].nVec, -1, int(cur), -1, int(pq)));
+      tightBatch.push_back(opCommitScales(6));
+      vcycleOps(tightBatch, R, Z, {true, int(nxt), int(base) + 4, false});
+      tightBatch.push_back(opNodalAxpyXpby(true, P, Z, nxt, cur, 1));
+      tightBatch.push_back(opCommitScales(1));
+    }
+    tightIt = 0;
+    submit({{"solve", init}}, true);
+  }
+
+  void advanceInit(const std::vector<float>& Sv) {
+    if (Sv.empty()) throw std::runtime_error("topopt::Solver: readback failed during init");
+    if (phase == InitPhase::Tight) {
+      const double fn = fNorm != 0 ? fNorm : 1;
+      const double rel = std::sqrt(std::max(double(Sv[SL_TIGHT + 4]), 0.0)) / fn;
+      if (rel > 1e-6 && tightIt < 400) {
+        const int nb = tightIt < 8 ? 1 : 3;
+        Ops ph;
+        for (int b = 0; b < nb; b++) ph.insert(ph.end(), tightBatch.begin(), tightBatch.end());
+        tightIt += 2 * nb;
+        submit({{"solve", ph}}, true);
+        return;
+      }
+      // reference compliance of the uniform design
+      Ops audit;
+      audit.push_back(opMat(0, true, vBufs[vIdx], r, f));
+      statsOps(audit, vBufs[vIdx], r, SL_STATS);
+      phase = InitPhase::Audit;
+      submit({{"s", audit}}, true);
+      return;
+    }
+    if (phase == InitPhase::Audit) {
+      Cref = double(Sv[SL_STATS]);
+      haveCref = true;
+      writeFloats(S, SL_DOBJ_DIRTY, {0, 0});
+      progs.clear();
+      tightBatch.clear();
+      iter = 0;
+      phase = InitPhase::Ready;
+    }
+  }
+
+  // ---------------------------------------------------------------- the update program
+  const Program& program(int parity) {
+    auto it = progs.find(parity);
+    if (it != progs.end()) return it->second;
+    const wgpu::Buffer &vIn = vBufs[parity], &vOut = vBufs[1 - parity], &pIn = pBufs[parity], &pOut = pBufs[1 - parity];
+    // ops that the control kernels can switch off: their dispatch sizes go through the indirect buffer
+    std::vector<std::array<uint32_t, 4>> indEntries;
+    std::map<std::array<uint32_t, 4>, uint32_t> indMap;
+    auto wrapInd = [&](Op op, uint32_t group) {
+      const std::array<uint32_t, 4> e{op.wx, op.wy, op.wz, group};
+      auto f2 = indMap.find(e);
+      uint32_t slot;
+      if (f2 == indMap.end()) {
+        slot = uint32_t(indEntries.size());
+        if (slot >= MAX_IND_SLOTS) throw std::logic_error("topopt::Solver: indirect dispatch table is full");
+        indMap.emplace(e, slot);
+        indEntries.push_back(e);
+      } else slot = f2->second;
+      op.indirect = indBuf;
+      op.indirectOffset = uint64_t(slot) * 16;
+      return op;
+    };
+    Program pr;
+    // state: residual (+ first smoothing sweep), V-cycle, CG direction and step; then, only when the gate is
+    // closed, a second CG step (group STATE2)
+    const uint32_t rz = SL_STATE, pq = SL_STATE + 1, rr = SL_STATE + 40;
+    const CgMeta cg{SL_STATE + 48, SL_STATE + 49, SL_STATE + 50};
+    pr.state.push_back(opMat(0, true, vIn, r, f, residJac0()));
+    vcycleOps(pr.state, r, z, {true, int(rz), int(rr), true});
+    opCgEnergyDot(pr.state, pIn, pOut, rz, cg.sPrevRZ, cg.sPrevOpen, pq, cg.sPR);
+    opVUpdateAEStats(pr.state, vIn, pOut, vOut, cg.sPR, pq, SL_STATS, rr, true, cg);
+    const size_t stateCtrlAt = pr.state.size();
+    pr.state.emplace_back();
+    {
+      Ops st2;
+      st2.push_back(opMat(0, true, vOut, r, f, residJac0()));
+      vcycleOps(st2, r, z, {true, int(rz), int(rr), true});
+      opCgXpbyDot(st2, rz, cg.sPrevRZ, cg.sPrevOpen, cg.sPR, pOut);  // in place, so pOut is current whether or not this ran
+      opEnergyDot(st2, pOut, int(pq));
+      st2.push_back(opSoaAxpy(vOut, pOut, cg.sPR, pq));
+      opVUpdateAEStats(st2, vOut, nullptr, vOut, 0, 0, SL_STATS, rr, false, cg);
+      for (const Op& op : st2) pr.state.push_back(wrapInd(op, IND_STATE2));
+    }
+    // stats: the control kernel opens or closes the design groups; objective sums when no design step computes them
+    const size_t designCtrlAt = pr.stats.size();
+    pr.stats.emplace_back();
+    {
+      Ops dobj;
+      opDobjFast(dobj, SL_STATS);
+      for (const Op& op : dobj) pr.stats.push_back(wrapInd(op, IND_DOBJ));
+    }
+    // design: gradient, smoothing (x, y, z, then x, y, z again), line search, step + relaxation + new stiffness
+    {
+      const uint32_t sb = SL_MM;
+      Ops d;
+      opGradBlurX(d, dX);
+      d.push_back(opBlur1dWide(1, dX, dY));
+      d.push_back(opBlur1dWide(2, dY, dX, true));
+      d.push_back(opBlur1dWide(0, dX, dY));
+      d.push_back(opBlur1dWide(1, dY, dX));
+      d.push_back(opBlur1dWide(2, dX, dY, false, useLoadPad()));
+      opMmEvalSelect(d, dY, sb);
+      d.push_back(opSelectRelaxInterp(dY, sb));
+      d.push_back(vec(true, phi, phiR, N));
+      for (const Op& op : d) pr.design.push_back(wrapInd(op, IND_DESIGN));
+    }
+    for (const Op& op : hierarchyOps(true)) pr.hier.push_back(wrapInd(op, IND_DESIGN));
+    // the table of dispatch sizes that the control kernels copy into the indirect buffer
+    {
+      std::vector<uint32_t> tbl;
+      for (const auto& e : indEntries) tbl.insert(tbl.end(), e.begin(), e.end());
+      std::string key;
+      for (uint32_t v : tbl) key += std::to_string(v) + ',';
+      if (!indTable || key != indTableKey) {
+        indTable = buf(tbl.size() * 4);
+        queue.WriteBuffer(indTable, 0, tbl.data(), tbl.size() * 4);
+        indTableKey = key;
+      }
+      const Gate gt = gate();
+      const double n = double(indEntries.size());
+      pr.state[stateCtrlAt] = op3D("stctrl", 0, {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max)}, {{1, S}, {2, indTable}, {3, indBuf}}, 1, 1, 1);
+      pr.stats[designCtrlAt] = op3D("desctrl", 0, {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max), U(1), U(SL_MM), U(1), U(1)},
+                                    {{1, S}, {2, indTable}, {3, indBuf}}, 1, 1, 1);
+    }
+    return progs.emplace(parity, std::move(pr)).first->second;
+  }
+
+  void encodeStep(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
+    if (phase != InitPhase::Ready) throw std::logic_error("topopt::Solver: encodeStep before init has finished");
+    if (padMovePending) {
+      padMovePending = false;
+      Ops pad = opMovePad();
+      pad.push_back(interpOp());
+      for (const Op& op : hierarchyOps(false)) pad.push_back(op);
+      encode(enc, {{"pad", pad}}, ts);
+    }
+    const Program& pr = program(vIdx);
+    encode(enc, {{"state", pr.state}, {"stats", pr.stats}, {"design", pr.design}, {"update", pr.hier}}, ts);
+    vIdx ^= 1;
+    iter++;
+  }
+
+  Stats statsFrom(const std::vector<float>& Sv) const {
+    Stats st;
+    const uint32_t b = SL_STATS;
+    const double fv = Sv[b], rv = Sv[b + 1];
+    st.C = (fv + rv) / Cref;  // variational estimate 2 f.v - v.K.v = f.v + r.v
+    st.vol = Sv[b + 3];
+    st.per = Sv[b + 4];
+    st.J = st.C + st.vol + st.per;
+    st.volFrac = double(Sv[b + 5]) / double(N);
+    st.phiMean = double(Sv[b + 6]) / double(N);
+    st.res = std::sqrt(std::max(double(Sv[b + 2]), 0.0)) / (fNorm != 0 ? fNorm : 1);
+    return st;
+  }
+};
+
+Solver::Solver(const wgpu::Device& device, Grid grid, const SolverParams& params) : d_(std::make_unique<Impl>()) {
+  Impl& s = *d_;
+  if (!grid.nx || !grid.ny || !grid.nz) throw std::invalid_argument("topopt::Solver: empty grid");
+  if (grid.nx % 4 || grid.ny % 4 || grid.nz % 4) throw std::invalid_argument("topopt::Solver: grid sizes must be multiples of 4");
+  s.device = device;
+  s.queue = device.GetQueue();
+  s.g = grid;
+  s.o = params;
+  s.N = grid.cells();
+  s.buildLevels();
+  s.alloc();
+  s.lmaxElem = elementBlockLmax(s.K0host);
+  s.w1 = 0.56 * (3.160256 / s.lmaxElem);
+  const double rho = 0.95 * s.lmaxElem, x1 = (5 + std::sqrt(5.0)) / 8, x2 = (5 - std::sqrt(5.0)) / 8;
+  s.preW2[0] = 1 / (rho * x1); s.preW2[1] = 1 / (rho * x2);
+  s.postW2[0] = s.preW2[1]; s.postW2[1] = s.preW2[0];
+}
+
+Solver::~Solver() = default;
+Solver::Solver(Solver&&) noexcept = default;
+Solver& Solver::operator=(Solver&&) noexcept = default;
+
+Grid Solver::grid() const { return d_->g; }
+const SolverParams& Solver::params() const { return d_->o; }
+
+void Solver::setParams(const SolverParams& p) {
+  Impl& s = *d_;
+  if (p.nu != s.o.nu || p.e0 != s.o.e0) throw std::invalid_argument("topopt::Solver: nu and e0 are fixed at construction");
+  const bool padChanged = p.loadPad != s.o.loadPad;
+  s.o = p;
+  s.progs.clear();
+  if (padChanged) s.updateLoadPad();
+}
+
+void Solver::setScene(std::span<const Support> supports) { d_->setScene(supports); }
+void Solver::setLoad(const Load& load) { d_->setLoad(load); }
+
+void Solver::init() {
+  Impl& s = *d_;
+  if (s.slotsRb.pending()) { s.reinit = true; s.phase = Impl::InitPhase::Tight; return; }  // restart once the readback in flight is back
+  s.startInit();
+}
+
+void Solver::update() {
+  Impl& s = *d_;
+  std::vector<float> Sv;
+  if (s.slotsRb.take(Sv)) {
+    if (s.reinit) s.startInit();
+    else s.advanceInit(Sv);
+  }
+  if (s.statsRb.take(Sv) && !Sv.empty() && s.haveCref) {
+    s.stats = s.statsFrom(Sv);
+    s.stats.iteration = s.statsIter;
+    s.statsSerial++;
+  }
+}
+
+bool Solver::ready() const { return d_->phase == Impl::InitPhase::Ready; }
+void Solver::encodeStep(const wgpu::CommandEncoder& encoder, const PassTimestamps& ts) { d_->encodeStep(encoder, ts); }
+uint64_t Solver::iteration() const { return d_->iter; }
+
+void Solver::requestStats() {
+  Impl& s = *d_;
+  if (s.phase != Impl::InitPhase::Ready || s.statsRb.pending()) return;
+  s.statsIter = s.iter;
+  s.statsRb.request(s.device, s.S, SL_NSLOTS * 4);
+}
+const Stats& Solver::stats() const { return d_->stats; }
+uint64_t Solver::statsSerial() const { return d_->statsSerial; }
+
+const wgpu::Buffer& Solver::phi() const { return d_->phi; }
+double Solver::referenceCompliance() const { return d_->Cref; }
+const wgpu::Buffer& Solver::scalarSlots() const { return d_->S; }
+const wgpu::Buffer& Solver::displacement() const { return d_->vBufs[d_->vIdx]; }
+uint64_t Solver::displacementFloats() const { return d_->levels[0].nVec; }
+int Solver::levels() const { return int(d_->levels.size()); }
+std::vector<Solver::ShaderText> Solver::shaderSources() const { return d_->sources; }
+uint64_t Solver::bufferBytes() const { return d_->allocated; }
+
+}  // namespace topopt
