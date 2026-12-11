@@ -134,8 +134,8 @@ cpp/build/ref/apps/topopt_solver_trace --scene footbridge --n 256 --runs 3 --set
 ## Measurements
 
 All on the local RTX 4070 Ti SUPER (NVIDIA 595.71), Dawn v20260911 (`cpp/build/ref`), 512x256x256, minima over three
-rounds, entry = 4941492 (the hand-in commit differs from it in this file, a comment in one kernel and the trace tool's
-usage text). Baseline = 2beff76 binary with
+rounds, entry = 4941492 (the hand-in commit differs from it in this file, the page text, a comment in one kernel and the
+trace tool's usage text). Baseline = 2beff76 binary with
 `--sparse 1 --coarse-start 100`. Tables from `scratch/fable/contest/report.py fin3/base fin3/entry` (the tsv files
 and logs are in `scratch/fable/contest/fin3/`; `fin/` and `fin2/` hold two earlier rounds of earlier commits).
 
@@ -313,8 +313,9 @@ arches carry fewer, thicker hangers at a J that is 2.2% lower).
   `?coarse=0&move=0` and `?coarseview=linear`.
 - `cpp/tools/build_web.sh --check`: up to date. `node cpp/tests/page_check.mjs 128`: passed.
 - Page text: 3d.html describes the 200-update coarse opening, the hand-back, the coarse grid on moves (with the
-  coarse deck's thickness and the void strip), sparse updates including the stay rule, the dense refresh at every
-  sixteenth CG step and the skipped state steps. `cpp/README.md` documents every new option.
+  coarse deck's thickness and the void strip), sparse updates including the stay rule and the rebuilds of the
+  active parts, the dense refresh at every sixteenth CG step and the skipped state steps. `cpp/README.md` documents
+  every new option.
 
 ## Known issues and limits
 
