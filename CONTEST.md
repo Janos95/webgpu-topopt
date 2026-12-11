@@ -302,7 +302,9 @@ Stills, baseline left, entry right: the end of the opening in `scratch/fable/con
 
 **The deck differs after its load drag.** The baseline ends with two equal arches of about ten hangers each, the
 entry with unequal arches (the front one half as high, about seven hangers on it), at a settled J that is 2.4%
-lower. The coarse grid settles into that layout during the 100 updates after the move. With fewer coarse updates
+lower. The coarse grid settles into that layout during the 100 updates after the move; it is the layout of the
+half-resolution problem (the 2beff76 solver run on a 256x128x128 grid ends the session with the same unequal arches:
+`scratch/fable/contest/stills/adapt/deck_256grid.png`), not something the hand-over adds. With fewer coarse updates
 after a move the deck comes out closer to the baseline's, and the sessions get slower (one round each; close-up of
 the deck in `scratch/fable/contest/stills/adapt/deck_closeup.png`: baseline, 60, 100):
 
