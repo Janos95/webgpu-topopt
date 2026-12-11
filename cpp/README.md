@@ -175,7 +175,7 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   the displacement has 426,000 workgroups and cost 0.2 ms switched off.) Every kernel carries the guard, so that
   each has one pipeline; kernels that nothing switches bind an entry larger than any dispatch.
   `guardedDispatch = false` gives the indirect dispatches back.
-- The demos run the opening as 200 updates at half the resolution, `coarseOnMove = 100`, both takeover options,
+- The demos run the opening as 200 updates at half the resolution, `coarseOnMove = 40`, both takeover options,
   `coarseVoidStrip = 4`, `stateEvery = 3`, `sparseStay = 4`, `sparseRebuildRatio = 20`, and
   looser sparse settings than the library's defaults (`sparsePeriod = 16`, `sparseRebuild = 4`, `sparseCalm = 1`,
   `sparseRings = 1`):

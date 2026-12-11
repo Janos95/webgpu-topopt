@@ -66,10 +66,12 @@ struct DemoOptions {
   // Of those, at a quarter of the resolution (SolverParams::coarseStart2). Off: it reaches the same objective sooner
   // (and settles about 1% lower), but its designs are visibly simpler than those of an opening at half the resolution.
   int coarseStart2 = 0;
-  // Updates at half the resolution after a move of the load or the regions (SolverParams::coarseOnMove). More of
-  // them reach a given objective sooner (with 200 the deck is at 4.31 one second after its load drag instead of
-  // three), but with layouts of fewer members: the deck's two arches come out unequal.
-  int coarseOnMove = 100;
+  // Updates at half the resolution after the last move of the load or the regions (SolverParams::coarseOnMove): the
+  // coarse grid follows the drag and takes the first 40 updates of the rearrangement, the full grid decides the
+  // layout. More of them reach a given objective sooner (with 100 the sessions take 5 to 20% less GPU time, with 200
+  // the deck is at J = 4.31 one second after its load drag instead of three), but then the layout is the
+  // half-resolution grid's, which has fewer members: from 60 on the deck's two arches come out unequal.
+  int coarseOnMove = 40;
   int takeoverSharpen = 1;  // the full grid's start design: interfaces narrowed to its width (SolverParams::takeoverSharpen)
   bool takeoverScale = true;  // and its start displacement scaled to its energy minimum (SolverParams::takeoverScale)
   double coarseVoidStrip = 4; // the void beside a ribbon on the coarse grid, in its cells (SolverParams::coarseVoidStrip)
