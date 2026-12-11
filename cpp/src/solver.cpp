@@ -38,6 +38,11 @@ constexpr uint32_t SL_STATE = 0, SL_TIGHT = 64, SL_SCALE = 126, SL_FF = 127, SL_
 constexpr uint32_t SL_DOBJ_DIRTY = 160, SL_SC_R_CUR = 168;  // SC_R_CUR: first of the seven f16 scale slots
 // groups of the indirect dispatch table (what the control kernels switch on and off)
 constexpr uint32_t IND_DESIGN = 0, IND_DOBJ = 1, IND_STATE2 = 2;
+// sparse stepping: the first state step on the whole grid / on the active tiles, and the copy after a dense step
+constexpr uint32_t IND_DENSE = 3, IND_SPARSE = 4, IND_SYNC = 5;
+constexpr uint32_t IND_STEP_DENSE = 7, IND_STEP_SPARSE = 8;  // line search and design step on the whole grid / the active tiles
+constexpr uint32_t IND_ACT = 9;  // the rebuild of the active set after a design step
+constexpr uint32_t SL_SP_MODE = 200, SL_SP_END = 212;  // slots of shaders/solver/spmode.wgsl
 constexpr size_t MV_WORD = 9, NPARTS_WORD = 19;  // words of the design uniform block that some kernels reuse
 constexpr uint32_t MAX_PARTS = 1024, MAX_IND_SLOTS = 128;
 constexpr int CHEB_DEG0 = 1, CHEB_DEGC = 2;  // smoothing sweeps on level 0 / on the coarse levels
@@ -59,6 +64,8 @@ struct Op {
   uint32_t wx = 1, wy = 1, wz = 1;
   wgpu::Buffer indirect;  // set: dispatch indirectly from this buffer at indirectOffset
   uint64_t indirectOffset = 0;
+  std::string name;    // kernel variant and level (for profiling)
+  uint64_t bytes = 0;  // total size of the buffers it binds
 };
 using Ops = std::vector<Op>;
 struct Phase { const char* name; Ops ops; };
@@ -188,8 +195,8 @@ struct Readback {
 };
 
 // options of the op builders below
-struct MatOpts { bool f16X = false; wgpu::Buffer zTmpOut; double omega0 = 0; };
-struct JacOpts { wgpu::Buffer xc; bool doDotRZ = false; int sRZ = -1, sRR = -1; };
+struct MatOpts { bool f16X = false; wgpu::Buffer zTmpOut; double omega0 = 0; bool sparse = false; };
+struct JacOpts { wgpu::Buffer xc; bool doDotRZ = false; int sRZ = -1, sRR = -1; bool sparse = false, noReduce = false; };
 struct VcOpts { bool doDotRZ = false; int sRZ = -1, sRR = -1; bool skipL0Jac0 = false; };
 struct CgMeta { uint32_t sPrevOpen = 0, sPrevRZ = 0, sPR = 0; };
 using Flags = std::vector<std::pair<const char*, std::string>>;
@@ -232,6 +239,28 @@ struct Solver::Impl {
   wgpu::TextureView loadTexView;
   std::vector<Primitive> lastPrims;
   double lastTotalF = 1;
+
+  // sparse stepping: activity bricks (4^3 cells, one bit each), the mask of the active nodes, and per kernel tiling
+  // the list of tiles that touch an active brick
+  struct Tiling {
+    uint32_t ntx = 0, nty = 0, ntz = 0, slot = 0;
+    wgpu::Buffer flags, U;
+    wgpu::Texture listTex;
+    wgpu::TextureView list;
+    uint32_t count() const { return ntx * nty * ntz; }
+  };
+  bool sparseReady = false, activityDirty = false;
+  wgpu::Buffer brickU, Mb, Db, DUb, Dlast, MASKS, COUNTS, PART_STATS;
+  uint32_t nbx = 0, nby = 0, nbz = 0, wpr = 0;
+  uint64_t partBigEntries = 0;
+  Tiling tNode, tElem, tElemU, tCoarse, tDesign;
+
+  // coarse-to-fine start: a solver of half the resolution runs the opening; see startCoarse()
+  std::unique_ptr<Solver> coarse;
+  bool coarsePhase = false;
+  uint64_t coarseIter = 0, coarseDone = 0;
+  std::vector<Support> sceneSupports;
+  wgpu::Buffer regUInit;
 
   // pipelines, ops, programs
   std::unordered_map<std::string, wgpu::ComputePipeline> pipes;  // by expanded source
@@ -367,7 +396,13 @@ struct Solver::Impl {
   }
   Op op3D(const std::string& family, uint32_t level, const Flags& flags, const Words& words, const Binds& binds, uint32_t gx, uint32_t gy, uint32_t gz,
           const Binds& extra = {}) {
-    return opOf(pipe(family, level, flags), words, nullptr, binds, gx, gy, gz, extra);
+    Op op = opOf(pipe(family, level, flags), words, nullptr, binds, gx, gy, gz, extra);
+    op.name = family;
+    for (const auto& [k, v] : flags) op.name += std::string(" ") + k + "=" + v;
+    op.name += " @L" + std::to_string(level);
+    op.bytes = 0;
+    for (const Binds* bs : {&binds, &extra}) for (const auto& [k, res] : *bs) if (res.e.buffer) op.bytes += res.e.buffer.GetSize();
+    return op;
   }
   // op over `threads` invocations in 1D workgroups of 256, folded into two dispatch dimensions
   Op opThreads(const std::string& family, uint32_t level, const Flags& flags, const Words& words, const Binds& binds, uint64_t threads) {
@@ -488,7 +523,8 @@ struct Solver::Impl {
     const uint64_t wgNode = uint64_t(ceilDiv(lv0.nnx, 15)) * ceilDiv(lv0.nny, 15) * ceilDiv(lv0.nnz, bzd);
     const uint64_t wgElem = uint64_t(ceilDiv(lv0.nex, 16)) * ceilDiv(lv0.ney, 16) * ceilDiv(lv0.nez, bzd);
     const uint64_t wgGradX = uint64_t(ceilDiv(lv0.nex, 256)) * lv0.ney * ceilDiv(lv0.nez, bzd);
-    PART_BIG = buf(std::max<uint64_t>({1024, wgNode, wgElem, wgGradX}) * 16);
+    partBigEntries = std::max<uint64_t>({1024, wgNode, wgElem, wgGradX});
+    PART_BIG = buf(partBigEntries * 16);
     indBuf = buf(MAX_IND_SLOTS * 16, wgpu::BufferUsage::Indirect);
     S = buf(SL_NSLOTS * Fb);
     writeFloats(S, SL_SCALE, {1});
@@ -506,6 +542,7 @@ struct Solver::Impl {
   }
 
   void setScene(std::span<const Support> supports) {
+    sceneSupports.assign(supports.begin(), supports.end());
     const Level& lv0 = levels[0];
     const uint32_t nx = lv0.nnx, ny = lv0.nny, nz = lv0.nnz;
     freeBits.assign(lv0.nn, 7);
@@ -575,6 +612,7 @@ struct Solver::Impl {
     initDynScalesFromFy(fy);
     patch = Patch{uint32_t(ix0), uint32_t(ix1), uint32_t(iy), uint32_t(iz0), uint32_t(iz1)};
     haveLoad = true;
+    activityDirty = true;
     updateLoadPad();
     if (useLoadPad() && phase == InitPhase::Ready && iter > 0) {
       // the pad follows the load: recorded at the start of the next update (see encodeControls)
@@ -654,7 +692,8 @@ struct Solver::Impl {
 
   // the primitives with their bounding boxes (the kernel culls with them), and for a ribbon load the node range of
   // the loaded ribbons
-  void writeRegionUniforms(bool initOnly) {
+  void writeRegionUniforms(bool initOnly) { writeRegionUniforms(initOnly, regU); }
+  void writeRegionUniforms(bool initOnly, const wgpu::Buffer& target) {
     const std::vector<Primitive>& prims = lastPrims;
     const bool ribbonLoad = useRibbonLoad;
     const double h = 1.0 / g.ny;
@@ -715,7 +754,7 @@ struct Solver::Impl {
     putF(4, h); u[5] = initOnly ? 1 : 0; u[6] = lv0.nnx; u[7] = lv0.nny;
     putF(8, gMin[0]); putF(9, gMin[1]); putF(10, gMin[2]); putF(11, lv0.nnz);
     putF(12, gMax[0]); putF(13, gMax[1]); putF(14, gMax[2]); putF(15, lastTotalF);
-    queue.WriteBuffer(regU, 0, u.data(), (16 + count * 12) * 4);
+    queue.WriteBuffer(target, 0, u.data(), (16 + count * 12) * 4);
     if (ribbonLoad) {
       if (!hasLoaded) { lix0 = 1; lix1 = 0; liy0 = 1; liy1 = 0; liz0 = 1; liz1 = 0; }
       uint32_t lu[12] = {lv0.nnx, lv0.nny, lv0.nnz, uint32_t(liy0), uint32_t(lix0), uint32_t(lix1), uint32_t(liz0), uint32_t(liz1), 0, uint32_t(liy1), 0, 0};
@@ -723,17 +762,21 @@ struct Solver::Impl {
     }
   }
   // re-evaluates the region mask; restores the design where a region left, saves it where one arrived
-  Op opRegionUpdate() {
+  Op opRegionUpdate() { return opRegionUpdate(regU); }
+  Op opRegionUpdate(const wgpu::Buffer& uniforms) {
     const uint64_t totalW = uint64_t(g.nx >> 4) * g.ny * g.nz;
     const uint64_t nwg = std::max<uint64_t>(1, (totalW + 255) / 256);
     const uint32_t wx = uint32_t(std::min<uint64_t>(nwg, 32768)), wy = ceilDiv(nwg, wx);
-    return opOf(pipe("regupd", 0), {}, regU, {{1, phi}, {2, phiSave}, {3, regMask}}, wx, wy, 1);
+    Op op = opOf(pipe("regupd", 0), {}, uniforms, {{1, phi}, {2, phiSave}, {3, regMask}}, wx, wy, 1);
+    op.name = "regupd @L0"; op.bytes = phi.GetSize() + phiSave.GetSize() + regMask.GetSize();
+    return op;
   }
   // the load map of the loaded ribbons (top node per column) and the force per node from the exact node count
   void opRibbonLoadOps(Ops& out, double totalF, uint32_t scaleMode) {
     const Level& lv0 = levels[0];
     const uint32_t gx = ceilDiv(lv0.nnx, 16), gz = ceilDiv(lv0.nnz, 16);
     out.push_back(opOf(pipe("loadmap", 0), {}, regU, {{1, lv0.MASK}, {2, loadTexView}, {3, PART_BIG}}, gx, gz, 1));
+    out.back().name = "loadmap @L0";
     out.push_back(op3D("finload", 0, {}, {U(double(gx) * gz), U(scaleMode), F(totalF), U(0)}, {{1, PART_BIG}, {2, S}}, 1, 1, 1));
   }
   void setPrimitives(std::span<const Primitive> prims, const RegionOptions& ro) {
@@ -756,6 +799,88 @@ struct Solver::Impl {
     progs.clear();
   }
   Binds loadBinds() const { return useRibbonLoad ? Binds{{9, loadU}, {10, loadTexView}} : Binds{{9, loadU}}; }
+
+  // ---------------------------------------------------------------- sparse stepping
+  // The void around the structure takes most of the grid, and nearly all of the work of an update streams over it.
+  // A sparse update runs the level-0 kernels only on the tiles that touch the active set: the bricks that hold
+  // material (phi > sparsePhiTol) grown by sparseRings bricks. Outside it the displacement stays as it is and acts
+  // as boundary data; every sparsePeriod-th update is a dense one, which moves the void's displacement, measures how
+  // much of the energy error sits there and lets the next updates be sparse only while that is small against the
+  // gate's tolerance. The design, the coarse levels and all statistics are as in the dense update.
+  void writeBrickUniform() {
+    const Level& lv = levels[0];
+    uint32_t u[20] = {g.nx, g.ny, g.nz, nbx, nby, nbz, wpr, uint32_t(std::max(0, o.sparseRings)), 0, lv.nnx, lv.nny, lv.nnz, 0, 0, 0, 0, 0, 0, 0, lv.maskStride};
+    const float tol = float(o.sparsePhiTol);
+    std::memcpy(&u[8], &tol, 4);
+    if (patch && !useRibbonLoad) {  // the bricks under the load patch are always active
+      auto lo = [](uint32_t n) { return (n > 0 ? n - 1 : 0) >> 2; };
+      auto hi = [](uint32_t n, uint32_t ne) { return std::min(n, ne - 1) >> 2; };
+      u[12] = lo(patch->ix0); u[13] = hi(patch->ix1, g.nx);
+      u[14] = lo(patch->iy); u[15] = hi(patch->iy, g.ny);
+      u[16] = lo(patch->iz0); u[17] = hi(patch->iz1, g.nz);
+      u[18] = 1;
+    }
+    queue.WriteBuffer(brickU, 0, u, sizeof u);
+  }
+  void ensureSparse() {
+    if (sparseReady) return;
+    const Level &lv = levels[0], &c = levels[1];
+    nbx = g.nx / 4; nby = g.ny / 4; nbz = g.nz / 4; wpr = ceilDiv(nbx, 32);
+    const uint64_t words = uint64_t(wpr) * nby * nbz;
+    brickU = uniform(80);
+    Mb = buf(words * 4); Db = buf(words * 4); DUb = buf(words * 4); Dlast = buf(words * 4);
+    MASKS = buf(lv.maskWords * 4);
+    COUNTS = buf(64);
+    PART_STATS = buf(partBigEntries * 16);
+    uint32_t counts[16] = {};
+    auto mk = [&](Tiling& t, uint32_t slot, std::array<uint32_t, 3> nt, std::array<int32_t, 3> s, std::array<int32_t, 3> org, std::array<int32_t, 3> h1) {
+      t.ntx = nt[0]; t.nty = nt[1]; t.ntz = nt[2]; t.slot = slot;
+      t.flags = buf(uint64_t(t.count()) * 4);
+      t.U = uniform(80);
+      const int32_t u[20] = {int32_t(nt[0]), int32_t(nt[1]), int32_t(nt[2]), int32_t(slot), s[0], s[1], s[2], 0, org[0], org[1], org[2], 0, 0, 0, 0, 0, h1[0], h1[1], h1[2], 0};
+      queue.WriteBuffer(t.U, 0, u, sizeof u);
+      wgpu::TextureDescriptor td;
+      td.size = {256, ceilDiv(t.count() + 4, 256), 1};
+      td.format = wgpu::TextureFormat::R32Uint;
+      td.usage = wgpu::TextureUsage::StorageBinding | wgpu::TextureUsage::TextureBinding;
+      t.listTex = device.CreateTexture(&td);
+      t.list = t.listTex.CreateView();
+      counts[slot] = t.count();  // "everything active" until the first activity pass
+    };
+    const int32_t bz = int32_t(lv.bz), bzC = int32_t(lv.bzC);
+    const auto eg = elemGroups();
+    // node tiles (residual, smoother): own nodes only. Element tiles (search direction, update): their elements
+    // reach one node further. Coarse-node tiles (residual + restriction): fine nodes 2c - 1 .. 2c + 1 of their nodes.
+    mk(tNode, 0, {ceilDiv(lv.nnx, 15), ceilDiv(lv.nny, 15), ceilDiv(lv.nnz, lv.bz)}, {15, 15, bz}, {0, 0, 0}, {0, 0, 0});
+    mk(tElem, 1, eg, {16, 16, bz}, {0, 0, 0}, {1, 1, 1});
+    mk(tElemU, 2, eg, {16, 16, bz}, {0, 0, 0}, {1, 1, 1});
+    mk(tCoarse, 3, {ceilDiv(c.nnx, 7), ceilDiv(c.nny, 7), ceilDiv(c.nnz, lv.bzC)}, {14, 14, 2 * bzC}, {-1, -1, -1}, {1, 1, 1});
+    // cell tiles of the design step's line search and step
+    mk(tDesign, 4, designGroups(), {16, 16, int32_t(std::min(lv.bz, 16u))}, {0, 0, 0}, {0, 0, 0});
+    queue.WriteBuffer(COUNTS, 0, counts, sizeof counts);
+    writeBrickUniform();
+    sparseReady = true;
+  }
+  Op named(Op op, const char* name, uint64_t bytes = 0) { op.name = name; op.bytes = bytes; return op; }
+  // material bricks (scan: from phi), the active set, the mask of its nodes and the tile lists
+  Ops activityOps(bool scan) {
+    const Level& lv = levels[0];
+    const uint64_t words = uint64_t(wpr) * nby * nbz;
+    Ops out;
+    if (scan) out.push_back(named(opOf(pipe("brickscan", 0), {}, brickU, {{1, phi}, {2, Mb}}, wpr, nby, nbz), "brickscan @L0", phi.GetSize()));
+    const uint32_t nwg = ceilDiv(words, 64), wx = std::min(nwg, 32768u);
+    out.push_back(named(opOf(pipe("brickdil", 0), {}, brickU, {{1, Mb}, {2, Db}, {3, DUb}, {4, Dlast}}, wx, ceilDiv(nwg, wx), 1), "brickdil @L0"));
+    out.push_back(named(opOf(pipe("nodemask", 0), {}, brickU, {{1, lv.MASK}, {2, Db}, {3, MASKS}}, ceilDiv(lv.maskStride, 64), lv.nny, lv.nnz), "nodemask @L0",
+                        2 * MASKS.GetSize()));
+    for (Tiling* tl : {&tNode, &tElem, &tElemU, &tCoarse, &tDesign})
+      out.push_back(named(opOf(pipe("tilelist", 0), {}, brickU, {{1, tl->U}, {2, tl == &tElemU ? DUb : Db}, {3, tl->flags}, {4, COUNTS}, {5, tl->list}}, 1, 1, 1),
+                          "tilelist @L0"));
+    return out;
+  }
+  Op opZero(const wgpu::Buffer& Y, uint64_t words) { return opThreads("zerou", 0, {}, {U(double(words)), U(0), U(0), U(0)}, {{1, Y}}, words); }
+  Op opCopyWords(const wgpu::Buffer& Y, const wgpu::Buffer& X, uint64_t words) {
+    return opThreads("copyu", 0, {}, {U(double(words)), U(0), U(0), U(0)}, {{1, Y}, {2, X}}, words);
+  }
 
   // ---------------------------------------------------------------- uniform words
   Words gridWords(const Level& lv) const {
@@ -785,15 +910,17 @@ struct Solver::Impl {
     const bool bF16 = resid && !analyticLoad && lv.f16B;
     const bool zF16 = doJac0 && lv.f16X;
     const bool usesS = m.f16X || bF16 || zF16 || ribbonLoad;
-    Binds binds{{1, X}, {2, Y}, {4, lv.E}, {5, lv.MASK}};
+    Binds binds{{1, X}, {2, Y}, {4, lv.E}, {5, m.sparse ? MASKS : lv.MASK}};
     if (resid && !analyticLoad) binds.emplace_back(3, B);
     if (usesS) binds.emplace_back(6, S);
     if (doJac0) binds.emplace_back(7, m.zTmpOut);
     Words words = gridWords(lv);
     for (const Word& w : {F(m.omega0), U(0), U(0), U(0)}) words.push_back(w);
-    const Flags flags{{"MODE", resid ? "resid" : "matvec"}, {"LOAD", analyticLoad ? (ribbonLoad ? "RL" : "L") : "B"}, {"JAC0", b01(doJac0)},
-                      {"F16_X", b01(m.f16X)}, {"F16_Z", b01(zF16)}};
-    return op3D("matres", l, flags, words, binds, ceilDiv(lv.nnx, 15), ceilDiv(lv.nny, 15), ceilDiv(lv.nnz, lv.bz), analyticLoad ? loadBinds() : Binds{});
+    Flags flags{{"MODE", resid ? "resid" : "matvec"}, {"LOAD", analyticLoad ? (ribbonLoad ? "RL" : "L") : "B"}, {"JAC0", b01(doJac0)},
+                {"F16_X", b01(m.f16X)}, {"F16_Z", b01(zF16)}};
+    Binds extra = analyticLoad ? loadBinds() : Binds{};
+    if (m.sparse) { flags.emplace_back("SPARSE", "1"); extra.emplace_back(11, tNode.list); }
+    return op3D("matres", l, flags, words, binds, ceilDiv(lv.nnx, 15), ceilDiv(lv.nny, 15), ceilDiv(lv.nnz, lv.bz), extra);
   }
 
   // first smoothing sweep from zero: Y = omega * blockdiag^-1 B
@@ -819,28 +946,32 @@ struct Solver::Impl {
     Words words = gridWords(lv);
     for (const Word& w : {F(omega), U(lc ? lc->nny : 0), U(lc ? lc->stride : 0), U(lc ? double(lc->nPlane) : 0), F(0), U(lc ? lc->nnz : 0), U(0), U(0)})
       words.push_back(w);
-    Binds binds{{2, B}, {3, lv.E}, {4, lv.MASK}, {5, Y}, {1, X}};
+    Binds binds{{2, B}, {3, lv.E}, {4, j.sparse ? MASKS : lv.MASK}, {5, Y}, {1, X}};
     if (doProlong) binds.emplace_back(6, j.xc);
     if (j.doDotRZ) binds.emplace_back(7, PART_BIG);
     if (usesS) binds.emplace_back(8, S);
     const uint32_t gx = ceilDiv(lv.nnx, 15), gy = ceilDiv(lv.nny, 15), gz = ceilDiv(lv.nnz, lv.bz);
-    const Flags flags{{"PROLONG", b01(doProlong)}, {"DOT", b01(j.doDotRZ)}, {"F16_X", b01(f16X)}, {"F16_B", b01(f16B)}, {"F16_Y", b01(f16Y)},
-                      {"F16_XC", b01(f16XC)}};
-    out.push_back(op3D("bjac", l, flags, words, binds, gx, gy, gz));
-    if (j.doDotRZ)  // the final reduction also updates the f16 scales of the next vectors
+    Flags flags{{"PROLONG", b01(doProlong)}, {"DOT", b01(j.doDotRZ)}, {"F16_X", b01(f16X)}, {"F16_B", b01(f16B)}, {"F16_Y", b01(f16Y)},
+                {"F16_XC", b01(f16XC)}};
+    Binds extra;
+    if (j.sparse) { flags.emplace_back("SPARSE", "1"); extra.emplace_back(11, tNode.list); }
+    out.push_back(op3D("bjac", l, flags, words, binds, gx, gy, gz, extra));
+    if (j.doDotRZ && !j.noReduce)  // the final reduction also updates the f16 scales of the next vectors
       out.push_back(op3D("redvc", 0, {}, {U(double(gx) * gy * gz), I(j.sRZ), I(j.sRR), U(K() ? 1 : 0)}, {{1, PART_BIG}, {2, S}}, 1, 1, 1));
   }
 
   // BC = restriction of (B - K X) to the next level
-  Op opResidRestrict(uint32_t lf, const wgpu::Buffer& X, const wgpu::Buffer& B, const wgpu::Buffer& BC) {
+  Op opResidRestrict(uint32_t lf, const wgpu::Buffer& X, const wgpu::Buffer& B, const wgpu::Buffer& BC, bool sparse = false) {
     const Level &fl = levels[lf], &c = levels[lf + 1];
     const bool f16X = fl.f16X, f16B = fl.f16B, f16BC = c.f16B;
     Words words = gridWords(fl);
     for (const Word& w : {U(c.nnx), U(c.nny), U(c.nnz), U(c.stride), U(double(c.nPlane)), F(0), U(0), U(0)}) words.push_back(w);
-    Binds binds{{2, B}, {3, fl.E}, {4, fl.MASK}, {5, c.MASK}, {6, BC}, {1, X}};
+    Binds binds{{2, B}, {3, fl.E}, {4, sparse ? MASKS : fl.MASK}, {5, c.MASK}, {6, BC}, {1, X}};
     if (f16X || f16B || f16BC) binds.emplace_back(7, S);
-    return op3D("resrest", lf, {{"F16_X", b01(f16X)}, {"F16_B", b01(f16B)}, {"F16_BC", b01(f16BC)}}, words, binds, ceilDiv(c.nnx, 7), ceilDiv(c.nny, 7),
-                ceilDiv(c.nnz, fl.bzC));
+    Flags flags{{"F16_X", b01(f16X)}, {"F16_B", b01(f16B)}, {"F16_BC", b01(f16BC)}};
+    Binds extra;
+    if (sparse) { flags.emplace_back("SPARSE", "1"); extra.emplace_back(11, tCoarse.list); }
+    return op3D("resrest", lf, flags, words, binds, ceilDiv(c.nnx, 7), ceilDiv(c.nny, 7), ceilDiv(c.nnz, fl.bzC), extra);
   }
 
   Op opReduceFinalFast(uint64_t nparts, std::array<int, 4> slots) {
@@ -865,15 +996,22 @@ struct Solver::Impl {
   }
 
   // pOut = z + beta pIn (beta from the carried r.z), with p.Kp and p.r of the new direction
-  void opCgEnergyDot(Ops& out, const wgpu::Buffer& pIn, const wgpu::Buffer& pOut, uint32_t sCurRZ, uint32_t sPrevRZ, uint32_t sPrevOpen, uint32_t sPQ, uint32_t sPR) {
+  // parts: 1 the kernel, 2 the final reduction, 3 both
+  void opCgEnergyDot(Ops& out, const wgpu::Buffer& pIn, const wgpu::Buffer& pOut, uint32_t sCurRZ, uint32_t sPrevRZ, uint32_t sPrevOpen, uint32_t sPQ, uint32_t sPR,
+                     bool sparse = false, int parts = 3) {
     const Level& lv = levels[0];
     const auto gr = elemGroups();
     Words words = gridWords(lv);
     for (const Word& w : {U(sCurRZ), U(sPrevRZ), U(sPrevOpen), U(0)}) words.push_back(w);
-    out.push_back(op3D("cgedot", 0, {{"F16_Z", b01(K())}, {"F16_P", b01(K())}}, words,
-                       {{1, z}, {2, pIn}, {3, r}, {4, lv.E}, {5, lv.MASK}, {6, S}, {7, pOut}, {8, PART_BIG}}, gr[0], gr[1], gr[2]));
-    out.push_back(op3D("redcge", 0, {}, {U(double(gr[0]) * gr[1] * gr[2]), U(sPQ), U(sPR), U(sCurRZ), U(sPrevRZ), U(sPrevOpen), U(0), U(0)},
-                       {{1, PART_BIG}, {2, S}}, 1, 1, 1));
+    Flags flags{{"F16_Z", b01(K())}, {"F16_P", b01(K())}};
+    Binds extra;
+    if (sparse) { flags.emplace_back("SPARSE", "1"); extra.emplace_back(11, tElem.list); }
+    if (parts & 1)
+      out.push_back(op3D("cgedot", 0, flags, words, {{1, z}, {2, pIn}, {3, r}, {4, lv.E}, {5, sparse ? MASKS : lv.MASK}, {6, S}, {7, pOut}, {8, PART_BIG}}, gr[0],
+                         gr[1], gr[2], extra));
+    if (parts & 2)
+      out.push_back(op3D("redcge", 0, {}, {U(double(gr[0]) * gr[1] * gr[2]), U(sPQ), U(sPR), U(sCurRZ), U(sPrevRZ), U(sPrevOpen), U(0), U(0)},
+                         {{1, PART_BIG}, {2, S}}, 1, 1, 1));
   }
 
   // pBuf = z + beta pBuf in place, with p.r
@@ -889,22 +1027,28 @@ struct Solver::Impl {
 
   // doUpdate: vOut = vIn + alpha Z. Always: the element energies AE of the result (the design gradient's source) and
   // the statistics f.v, r.v, |r|^2; the final reduction also judges the gate and commits the f16 scales.
+  // With sparse stepping the partial sums of the statistics go to a buffer of their own, in which the tiles outside
+  // the active set keep what they contributed when they were last computed. parts: 1 the kernel, 2 the reduction.
   void opVUpdateAEStats(Ops& out, const wgpu::Buffer& vIn, const wgpu::Buffer& Z, const wgpu::Buffer& vOut, uint32_t sRZ, uint32_t sPQ,
-                        uint32_t statsBase, uint32_t rrSlot, bool doUpdate, const CgMeta& cg) {
+                        uint32_t statsBase, uint32_t rrSlot, bool doUpdate, const CgMeta& cg, bool sparse = false, int parts = 3) {
     const Level& lv = levels[0];
     const auto gr = elemGroups();
     Words words = gridWords(lv);
     for (const Word& w : {U(sRZ), U(sPQ), F(1 / (haveCref && Cref != 0 ? Cref : 1.0)), U(0)}) words.push_back(w);
-    Binds binds{{1, vIn}, {3, lv.E}, {4, lv.MASK}, {7, AE}, {8, PART_BIG}};
+    const wgpu::Buffer& part = o.sparse ? PART_STATS : PART_BIG;
+    Binds binds{{1, vIn}, {3, lv.E}, {4, sparse ? MASKS : lv.MASK}, {7, AE}, {8, part}};
     if (doUpdate) { binds.emplace_back(2, Z); binds.emplace_back(5, S); binds.emplace_back(6, vOut); }
     else if (useRibbonLoad) binds.emplace_back(5, S);
-    const Flags flags{{"UPDATE", b01(doUpdate)}, {"RIBBON", b01(useRibbonLoad)}, {"F16_Z", b01(doUpdate && K())}};
-    out.push_back(op3D("vupdae", 0, flags, words, binds, gr[0], gr[1], gr[2], loadBinds()));
+    Flags flags{{"UPDATE", b01(doUpdate)}, {"RIBBON", b01(useRibbonLoad)}, {"F16_Z", b01(doUpdate && K())}};
+    Binds extra = loadBinds();
+    if (sparse) { flags.emplace_back("SPARSE", "1"); extra.emplace_back(11, tElemU.list); }
+    if (parts & 1) out.push_back(op3D("vupdae", 0, flags, words, binds, gr[0], gr[1], gr[2], extra));
     const Gate gt = gate();
-    out.push_back(op3D("redstats", 0, {},
-                       {U(double(gr[0]) * gr[1] * gr[2]), U(statsBase), U(rrSlot), U(gt.slot), U(gt.ffSlot), F(gt.max), U(cg.sPrevOpen), U(cg.sPrevRZ),
-                        U(cg.sPR), U(K() ? 1 : 0), U(0), U(0)},
-                       {{1, PART_BIG}, {2, S}}, 1, 1, 1));
+    if (parts & 2)
+      out.push_back(op3D("redstats", 0, {},
+                         {U(double(gr[0]) * gr[1] * gr[2]), U(statsBase), U(rrSlot), U(gt.slot), U(gt.ffSlot), F(gt.max), U(cg.sPrevOpen), U(cg.sPrevRZ),
+                          U(cg.sPR), U(K() ? 1 : 0), U(0), U(0)},
+                         {{1, part}, {2, S}}, 1, 1, 1));
   }
 
   uint32_t nodalGroups() const { return uint32_t(std::min<uint64_t>(4096, std::max<uint64_t>(1, (levels[0].nVecP + 255) / 256))); }
@@ -982,39 +1126,38 @@ struct Solver::Impl {
   // Symmetric V-cycle out = M^-1 rhs: pre-smoothing from zero (level 0: one block-Jacobi sweep, coarse levels: two
   // Chebyshev sweeps), fused residual + restriction, exact solve on the coarsest level, prolongation fused into the
   // first post-smoothing sweep. skipL0Jac0: the residual kernel already wrote the first sweep on level 0 into zTmp.
-  void vcycleOps(Ops& out, const wgpu::Buffer& rhs, const wgpu::Buffer& dst, const VcOpts& v) {
+  void vcycleOps(Ops& out, const wgpu::Buffer& rhs, const wgpu::Buffer& dst, const VcOpts& v) { vcycleFrom(out, 0, rhs, dst, v); }
+  // the same from level l down (level l > 0: the solution of its own right-hand side b, in the level's buffer)
+  wgpu::Buffer vcycleFrom(Ops& out, uint32_t l, const wgpu::Buffer& b, const wgpu::Buffer& dst, const VcOpts& v) {
     const uint32_t L = uint32_t(levels.size() - 1);
-    std::function<wgpu::Buffer(uint32_t, const wgpu::Buffer&)> rec = [&](uint32_t l, const wgpu::Buffer& b) -> wgpu::Buffer {
-      Level& lv = levels[l];
-      if (l == L) {
-        out.push_back(opCoarseSolve(b, lv.xA));
-        return lv.xA;
-      }
-      const int deg = l == 0 ? CHEB_DEG0 : CHEB_DEGC;
-      const double* preW = deg == 1 ? &w1 : preW2;
-      const double* postW = deg == 1 ? &w1 : postW2;
-      const wgpu::Buffer bufs[2] = {l == 0 ? dst : lv.xA, l == 0 ? zTmp : lv.xB};
-      const wgpu::Buffer nb = levels[l + 1].b;
-      int cur = 1;
-      if (!(l == 0 && v.skipL0Jac0)) out.push_back(opJac0(l, b, bufs[cur], preW[0]));
-      for (int s = 1; s < deg; s++) {
-        opBlkJacobi(out, l, bufs[cur], b, bufs[1 - cur], preW[s]);
-        cur = 1 - cur;
-      }
-      out.push_back(opResidRestrict(l, bufs[cur], b, nb));
-      const wgpu::Buffer xc = rec(l + 1, nb);
-      for (int s = 0; s < deg; s++) {
-        JacOpts j;
-        if (s == 0) j.xc = xc;
-        j.doDotRZ = l == 0 && s == deg - 1 && v.doDotRZ;
-        j.sRZ = v.sRZ; j.sRR = v.sRR;
-        opBlkJacobi(out, l, bufs[cur], b, bufs[1 - cur], postW[s], j);
-        cur = 1 - cur;
-      }
-      if (cur != 0) throw std::logic_error("topopt::Solver: V-cycle parity");
-      return bufs[0];
-    };
-    rec(0, rhs);
+    Level& lv = levels[l];
+    if (l == L) {
+      out.push_back(opCoarseSolve(b, lv.xA));
+      return lv.xA;
+    }
+    const int deg = l == 0 ? CHEB_DEG0 : CHEB_DEGC;
+    const double* preW = deg == 1 ? &w1 : preW2;
+    const double* postW = deg == 1 ? &w1 : postW2;
+    const wgpu::Buffer bufs[2] = {l == 0 ? dst : lv.xA, l == 0 ? zTmp : lv.xB};
+    const wgpu::Buffer nb = levels[l + 1].b;
+    int cur = 1;
+    if (!(l == 0 && v.skipL0Jac0)) out.push_back(opJac0(l, b, bufs[cur], preW[0]));
+    for (int s = 1; s < deg; s++) {
+      opBlkJacobi(out, l, bufs[cur], b, bufs[1 - cur], preW[s]);
+      cur = 1 - cur;
+    }
+    out.push_back(opResidRestrict(l, bufs[cur], b, nb));
+    const wgpu::Buffer xc = vcycleFrom(out, l + 1, nb, dst, v);
+    for (int s = 0; s < deg; s++) {
+      JacOpts j;
+      if (s == 0) j.xc = xc;
+      j.doDotRZ = l == 0 && s == deg - 1 && v.doDotRZ;
+      j.sRZ = v.sRZ; j.sRR = v.sRR;
+      opBlkJacobi(out, l, bufs[cur], b, bufs[1 - cur], postW[s], j);
+      cur = 1 - cur;
+    }
+    if (cur != 0) throw std::logic_error("topopt::Solver: V-cycle parity");
+    return bufs[0];
   }
 
   // ---------------------------------------------------------------- design kernels
@@ -1057,20 +1200,26 @@ struct Solver::Impl {
     return op3D("blur", 0, {{"AXIS", std::to_string(axis)}, {"SCALE", b01(fuseScale)}, {"MASK", std::to_string(mode)}}, words, binds, gx, gy, gz, extra);
   }
   // objective change of the four trial steps along D, then the choice among them
-  void opMmEvalSelect(Ops& out, const wgpu::Buffer& D, uint32_t sb) {
+  // parts: 1 the kernel, 2 the choice, 3 both
+  void opMmEvalSelect(Ops& out, const wgpu::Buffer& D, uint32_t sb, bool sparse = false, int parts = 3) {
     const auto gr = designGroups();
-    out.push_back(op3D("mmevald", 0, {}, dpWords(sb), {{1, phi}, {2, AE}, {3, D}, {4, S}, {5, PART_BIG}}, gr[0], gr[1], gr[2]));
+    Flags flags;
+    Binds extra;
+    if (sparse) { flags.emplace_back("SPARSE", "1"); extra.emplace_back(11, tDesign.list); }
+    if (parts & 1) out.push_back(op3D("mmevald", 0, flags, dpWords(sb), {{1, phi}, {2, AE}, {3, D}, {4, S}, {5, PART_BIG}}, gr[0], gr[1], gr[2], extra));
     Words fw = dpWords(sb);
     fw[NPARTS_WORD] = U(double(gr[0]) * gr[1] * gr[2]);
-    out.push_back(op3D("mmselfin", 0, {}, fw, {{1, PART_BIG}, {2, S}}, 1, 1, 1));
+    if (parts & 2) out.push_back(op3D("mmselfin", 0, {}, fw, {{1, PART_BIG}, {2, S}}, 1, 1, 1));
   }
   // take the chosen step, one Jacobi relaxation of the phase-field terms, new element stiffness and its first pooling
-  Op opSelectRelaxInterp(const wgpu::Buffer& D, uint32_t sb) {
+  Op opSelectRelaxInterp(const wgpu::Buffer& D, uint32_t sb, bool sparse = false) {
     const int mode = maskMode();
     const auto gr = designGroups();
     Binds binds{{1, phi}, {2, AE}, {4, S}, {3, D}, {5, phiR}, {6, E}, {7, levels[1].E}}, extra;
     bindMask(mode, binds, extra);
-    return op3D("sri", 0, {{"MASK", std::to_string(mode)}}, dpWords(sb), binds, gr[0], gr[1], gr[2], extra);
+    Flags flags{{"MASK", std::to_string(mode)}};
+    if (sparse) { flags.emplace_back("SPARSE", "1"); extra.emplace_back(11, tDesign.list); }
+    return op3D("sri", 0, flags, dpWords(sb), binds, gr[0], gr[1], gr[2], extra);
   }
   // volume and perimeter sums of the objective
   void opDobjFast(Ops& out, uint32_t base) {
@@ -1191,7 +1340,90 @@ struct Solver::Impl {
       tightBatch.clear();
       iter = 0;
       phase = InitPhase::Ready;
+      if (o.sparse) {
+        const std::vector<float> zeros(SL_SP_END - SL_SP_MODE, 0.0f);
+        queue.WriteBuffer(S, SL_SP_MODE * 4, zeros.data(), zeros.size() * 4);
+        activityDirty = true;
+      }
     }
+  }
+
+  // ---------------------------------------------------------------- coarse-to-fine start
+  // From the uniform start field every cell of the grid is in play and an update costs the most, while the design
+  // that emerges is coarse. With coarseStart > 0 a solver of half the resolution (an eighth of the cells) runs the
+  // first coarseStart updates; phi() shows its design, every coarse cell as eight cells. Then the design and the
+  // displacement are interpolated to this grid, the prescribed regions and the load pad are imposed at this
+  // resolution, and the updates continue here.
+  bool canCoarseStart() const { return o.coarseStart > 0 && g.nx % 8 == 0 && g.ny % 8 == 0 && g.nz % 8 == 0 && (!useRegions || g.nx % 32 == 0); }
+  SolverParams coarseParams() const {
+    SolverParams c = o;
+    c.coarseStart = 0;
+    c.sparse = false;
+    c.loadPad = o.loadPad > 0 ? (o.loadPad + 1) / 2 : 0;
+    return c;
+  }
+  // a ribbon thinner than a cell of the coarse grid would fall between its cell centres
+  std::vector<Primitive> coarsePrims() const {
+    std::vector<Primitive> v = lastPrims;
+    const double hc = 2.0 / g.ny;
+    for (Primitive& pr : v) if (pr.kind == Primitive::Kind::Ribbon) pr.t = std::max(pr.t, hc);
+    return v;
+  }
+  void startCoarse() {
+    coarsePhase = false; coarseIter = 0; coarseDone = 0;
+    if (!canCoarseStart()) { coarse.reset(); return; }
+    // the coarse solver is kept for the next restart (its pipelines take longer to build than its buffers cost)
+    if (!coarse) coarse = std::make_unique<Solver>(device, Grid{g.nx / 2, g.ny / 2, g.nz / 2}, coarseParams());
+    else coarse->setParams(coarseParams());
+    coarse->setScene(sceneSupports);
+    if (useRegions) {
+      const std::vector<Primitive> prims = coarsePrims();
+      coarse->setPrimitives(prims, {.ribbonLoad = useRibbonLoad, .totalF = lastTotalF});
+    } else {
+      coarse->clearRegions();
+    }
+    if (!useRibbonLoad && haveLoad) coarse->setLoad(load);
+    coarse->init();
+    coarsePhase = true;
+  }
+  Op opUpPhi(bool linear) {
+    return opThreads("upphi", 0, {{"MODE", linear ? "linear" : "const"}}, {U(g.nx), U(g.ny), U(g.nz), U(double(N))}, {{1, coarse->phi()}, {2, phi}}, N);
+  }
+  // the last pass of the coarse phase: this grid takes over
+  void encodeTakeover(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
+    const Level& lv = levels[0];
+    const uint32_t cnx = lv.nex / 2 + 1, cny = lv.ney / 2 + 1, cnz = lv.nez / 2 + 1, cstride = ceilDiv(cnx, 16) * 16;
+    Ops ops;
+    ops.push_back(opUpPhi(true));
+    if (useRegions && !lastPrims.empty()) {
+      // as in init: the regions are evaluated on the fresh design, there is nothing to restore under them
+      if (!regUInit) regUInit = uniform(64 + kMaxPrimitives * 48);
+      writeRegionUniforms(true, regUInit);
+      writeRegionUniforms(false);
+      ops.push_back(opRegionUpdate(regUInit));
+      if (useRibbonLoad) opRibbonLoadOps(ops, lastTotalF, 1);
+    } else if (useLoadPad()) {
+      // as in init: the pad is imposed, and moving it away later leaves void
+      updateLoadPad();
+      padPrev.reset();
+      for (const Op& op : opMovePad()) ops.push_back(op);
+      encode(enc, {{"takeover", ops}}, ts);
+      ops.clear();
+      enc.ClearBuffer(padSave);
+    }
+    ops.push_back(op3D("upv", 0, {}, {U(lv.nnx), U(lv.nny), U(lv.nnz), U(lv.stride), U(double(lv.nPlane)), U(cny), U(cstride), U(double(cstride) * cny * cnz)},
+                       {{1, coarse->displacement()}, {2, vBufs[vIdx]}, {3, lv.MASK}}, ceilDiv(lv.nnx, 64), lv.nny, lv.nnz));
+    ops.push_back(interpOp());
+    for (const Op& op : hierarchyOps(false)) ops.push_back(op);
+    // the search direction and the f16 scales start afresh, as after init
+    writeFloats(S, SL_STATE + 48, {1, 0, 0});
+    writeFloats(S, SL_DOBJ_DIRTY, {1});
+    if (haveLoad && !useRibbonLoad) initDynScalesFromFy(lastFy);
+    padMovePending = false; regionsPending = false;
+    activityDirty = true;
+    encode(enc, {{"takeover", ops}}, ts);
+    coarseDone = coarseIter;
+    coarsePhase = false;
   }
 
   // ---------------------------------------------------------------- the update program
@@ -1217,15 +1449,88 @@ struct Solver::Impl {
       op.indirectOffset = uint64_t(slot) * 16;
       return op;
     };
+    // the same for kernels that run on a list of tiles: (number of listed tiles, 1, 1) workgroups
+    auto wrapList = [&](Op op, uint32_t group, const Tiling& tl) {
+      const std::array<uint32_t, 4> e{0, 1, 1, group | ((tl.slot + 1) << 8)};
+      const std::array<uint32_t, 4> key{e[3], 0, 0, 0};
+      auto f2 = indMap.find(key);
+      uint32_t slot;
+      if (f2 == indMap.end()) {
+        slot = uint32_t(indEntries.size());
+        if (slot >= MAX_IND_SLOTS) throw std::logic_error("topopt::Solver: indirect dispatch table is full");
+        indMap.emplace(key, slot);
+        indEntries.push_back(e);
+      } else slot = f2->second;
+      op.indirect = indBuf;
+      op.indirectOffset = uint64_t(slot) * 16;
+      return op;
+    };
     Program pr;
     // state: residual (+ first smoothing sweep), V-cycle, CG direction and step; then, only when the gate is
     // closed, a second CG step (group STATE2)
     const uint32_t rz = SL_STATE, pq = SL_STATE + 1, rr = SL_STATE + 40;
     const CgMeta cg{SL_STATE + 48, SL_STATE + 49, SL_STATE + 50};
-    pr.state.push_back(opMat(0, true, vIn, r, f, residJac0()));
-    vcycleOps(pr.state, r, z, {true, int(rz), int(rr), true});
-    opCgEnergyDot(pr.state, pIn, pOut, rz, cg.sPrevRZ, cg.sPrevOpen, pq, cg.sPR);
-    opVUpdateAEStats(pr.state, vIn, pOut, vOut, cg.sPR, pq, SL_STATS, rr, true, cg);
+    const bool sp = o.sparse;
+    size_t modeCtrlAt = 0;
+    if (!sp) {
+      pr.state.push_back(opMat(0, true, vIn, r, f, residJac0()));
+      vcycleOps(pr.state, r, z, {true, int(rz), int(rr), true});
+      opCgEnergyDot(pr.state, pIn, pOut, rz, cg.sPrevRZ, cg.sPrevOpen, pq, cg.sPR);
+      opVUpdateAEStats(pr.state, vIn, pOut, vOut, cg.sPR, pq, SL_STATS, rr, true, cg);
+    } else {
+      // Every level-0 kernel twice: on the whole grid (group DENSE) and on the listed tiles with the mask of the
+      // active nodes (group SPARSE); the mode kernel enables one of the two. The coarse levels and the final
+      // reductions are shared: a sparse kernel leaves zeros in the partial sums of the tiles it skips.
+      ensureSparse();
+      const Level& c1 = levels[1];
+      Ops& st = pr.state;
+      modeCtrlAt = st.size();
+      st.emplace_back();
+      const auto zeroPart = [&] { return wrapInd(opZero(PART_BIG, partBigEntries * 4), IND_SPARSE); };
+      MatOpts ms = residJac0();
+      ms.sparse = true;
+      st.push_back(wrapInd(opMat(0, true, vIn, r, f, residJac0()), IND_DENSE));
+      st.push_back(wrapList(opMat(0, true, vIn, r, f, ms), IND_SPARSE, tNode));
+      st.push_back(wrapInd(opResidRestrict(0, zTmp, r, c1.b), IND_DENSE));
+      st.push_back(wrapInd(opZero(c1.b, c1.f16B ? c1.nVecP : c1.nVec), IND_SPARSE));
+      st.push_back(wrapList(opResidRestrict(0, zTmp, r, c1.b, true), IND_SPARSE, tCoarse));
+      const VcOpts vo{true, int(rz), int(rr), true};
+      const wgpu::Buffer xc = vcycleFrom(st, 1, c1.b, z, vo);
+      {
+        JacOpts j;
+        j.xc = xc; j.doDotRZ = true; j.sRZ = int(rz); j.sRR = int(rr); j.noReduce = true;
+        Ops d, s2;
+        opBlkJacobi(d, 0, zTmp, r, z, w1, j);
+        j.sparse = true;
+        opBlkJacobi(s2, 0, zTmp, r, z, w1, j);
+        st.push_back(wrapInd(d[0], IND_DENSE));
+        st.push_back(zeroPart());
+        st.push_back(wrapList(s2[0], IND_SPARSE, tNode));
+        const uint32_t nparts = tNode.count();
+        st.push_back(op3D("redvc", 0, {}, {U(nparts), I(int(rz)), I(int(rr)), U(K() ? 1 : 0)}, {{1, PART_BIG}, {2, S}}, 1, 1, 1));
+        // dense: how much of r.z lies outside the active set
+        st.push_back(wrapInd(op3D("redvoid", 0, {}, {U(nparts), U(0), U(0), U(0)}, {{1, PART_BIG}, {2, tNode.flags}, {3, S}}, 1, 1, 1), IND_DENSE));
+      }
+      {
+        Ops d, s2, red;
+        opCgEnergyDot(d, pIn, pOut, rz, cg.sPrevRZ, cg.sPrevOpen, pq, cg.sPR, false, 1);
+        opCgEnergyDot(s2, pIn, pOut, rz, cg.sPrevRZ, cg.sPrevOpen, pq, cg.sPR, true, 1);
+        opCgEnergyDot(red, pIn, pOut, rz, cg.sPrevRZ, cg.sPrevOpen, pq, cg.sPR, false, 2);
+        st.push_back(wrapInd(d[0], IND_DENSE));
+        st.push_back(zeroPart());
+        st.push_back(wrapList(s2[0], IND_SPARSE, tElem));
+        st.push_back(red[0]);
+      }
+      {
+        Ops d, s2, red;
+        opVUpdateAEStats(d, vIn, pOut, vOut, cg.sPR, pq, SL_STATS, rr, true, cg, false, 1);
+        opVUpdateAEStats(s2, vIn, pOut, vOut, cg.sPR, pq, SL_STATS, rr, true, cg, true, 1);
+        opVUpdateAEStats(red, vIn, pOut, vOut, cg.sPR, pq, SL_STATS, rr, true, cg, false, 2);
+        st.push_back(wrapInd(d[0], IND_DENSE));
+        st.push_back(wrapList(s2[0], IND_SPARSE, tElemU));
+        st.push_back(red[0]);
+      }
+    }
     const size_t stateCtrlAt = pr.state.size();
     pr.state.emplace_back();
     {
@@ -1237,6 +1542,12 @@ struct Solver::Impl {
       st2.push_back(opSoaAxpy(vOut, pOut, cg.sPR, pq));
       opVUpdateAEStats(st2, vOut, nullptr, vOut, 0, 0, SL_STATS, rr, false, cg);
       for (const Op& op : st2) pr.state.push_back(wrapInd(op, IND_STATE2));
+    }
+    if (sp) {
+      // after a dense update the two displacement buffers agree, so that sparse updates can leave tiles alone;
+      // and the active set of this state step is remembered (tiles that leave it are written once more)
+      pr.state.push_back(wrapInd(vec("copy", vIn, vOut, levels[0].nVec), IND_SYNC));
+      pr.state.push_back(opCopyWords(Dlast, Db, uint64_t(wpr) * nby * nbz));
     }
     // stats: the control kernel opens or closes the design groups; objective sums when no design step computes them
     const size_t designCtrlAt = pr.stats.size();
@@ -1256,10 +1567,31 @@ struct Solver::Impl {
       d.push_back(opBlur1dWide(0, dX, dY));
       d.push_back(opBlur1dWide(1, dY, dX));
       d.push_back(opBlur1dWide(2, dX, dY, false, true));
-      opMmEvalSelect(d, dY, sb);
-      d.push_back(opSelectRelaxInterp(dY, sb));
-      d.push_back(vec("copy", phi, phiR, N));
-      for (const Op& op : d) pr.design.push_back(wrapInd(op, IND_DESIGN));
+      if (!sp) {
+        opMmEvalSelect(d, dY, sb);
+        d.push_back(opSelectRelaxInterp(dY, sb));
+        d.push_back(vec("copy", phi, phiR, N));
+        for (const Op& op : d) pr.design.push_back(wrapInd(op, IND_DESIGN));
+      } else {
+        // The gradient and its smoothing run on the whole grid; the line search, the step and the copy of the new
+        // design either on the whole grid or on the tiles of the active set (outside it nothing moves).
+        for (const Op& op : d) pr.design.push_back(wrapInd(op, IND_DESIGN));
+        Ops ev, evS, fin;
+        opMmEvalSelect(ev, dY, sb, false, 1);
+        opMmEvalSelect(evS, dY, sb, true, 1);
+        opMmEvalSelect(fin, dY, sb, false, 2);
+        pr.design.push_back(wrapInd(ev[0], IND_STEP_DENSE));
+        pr.design.push_back(wrapInd(opZero(PART_BIG, partBigEntries * 4), IND_STEP_SPARSE));
+        pr.design.push_back(wrapList(evS[0], IND_STEP_SPARSE, tDesign));
+        pr.design.push_back(wrapInd(fin[0], IND_DESIGN));
+        pr.design.push_back(wrapInd(opSelectRelaxInterp(dY, sb), IND_STEP_DENSE));
+        pr.design.push_back(wrapList(opSelectRelaxInterp(dY, sb, true), IND_STEP_SPARSE, tDesign));
+        pr.design.push_back(wrapInd(vec("copy", phi, phiR, N), IND_STEP_DENSE));
+        pr.design.push_back(wrapList(op3D("tcopyc", 0, {{"SPARSE", "1"}}, {U(g.nx), U(g.ny), U(g.nz), U(double(N))}, {{1, phi}, {2, phiR}}, 1, 1, 1,
+                                          {{11, tDesign.list}}),
+                                     IND_STEP_SPARSE, tDesign));
+        for (const Op& op : activityOps(true)) pr.design.push_back(wrapInd(op, IND_ACT));  // the design moved: the new active set
+      }
     }
     for (const Op& op : hierarchyOps(true)) pr.hier.push_back(wrapInd(op, IND_DESIGN));
     // the table of dispatch sizes that the control kernels copy into the indirect buffer
@@ -1275,36 +1607,91 @@ struct Solver::Impl {
       }
       const Gate gt = gate();
       const double n = double(indEntries.size());
-      pr.state[stateCtrlAt] = op3D("stctrl", 0, {}, {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max)}, {{1, S}, {2, indTable}, {3, indBuf}}, 1, 1, 1);
-      pr.stats[designCtrlAt] = op3D("desctrl", 0, {}, {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max), U(1), U(SL_MM), U(1), U(1)},
-                                    {{1, S}, {2, indTable}, {3, indBuf}}, 1, 1, 1);
+      pr.state[stateCtrlAt] = op3D("stctrl", 0, sp ? Flags{{"SPARSE", "1"}} : Flags{}, {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max)},
+                                   {{1, S}, {2, indTable}, {3, indBuf}}, 1, 1, 1);
+      if (sp)
+        pr.state[modeCtrlAt] = op3D("spmode", 0, {},
+                                    {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max), U(double(std::max(1, o.sparsePeriod))), U(tNode.count()),
+                                     F(o.sparseMaxActive), F(o.sparseVoidTol), U(cg.sPrevOpen), F(o.sparseCalm), U(0), U(0)},
+                                    {{1, S}, {2, indTable}, {3, indBuf}, {4, COUNTS}}, 1, 1, 1);
+      pr.stats[designCtrlAt] = op3D("desctrl", 0, sp ? Flags{{"SPARSE", "1"}} : Flags{}, {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max), U(1), U(SL_MM), U(1), U(1)},
+                                    sp ? Binds{{1, S}, {2, indTable}, {3, indBuf}, {4, COUNTS}} : Binds{{1, S}, {2, indTable}, {3, indBuf}}, 1, 1, 1);
     }
     return progs.emplace(parity, std::move(pr)).first->second;
   }
 
   // what a moved pad or changed regions need before the next update: one pass "ctrl"
-  void encodeControls(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
-    if (phase != InitPhase::Ready || !(padMovePending || regionsPending)) return;
+  Ops controlOps() {
     Ops ctrl;
-    if (regionsPending) {
-      ctrl.push_back(opRegionUpdate());
-      if (useRibbonLoad) opRibbonLoadOps(ctrl, lastTotalF, 2);
-    } else {
-      ctrl = opMovePad();
+    if (padMovePending || regionsPending) {
+      if (regionsPending) {
+        ctrl.push_back(opRegionUpdate());
+        if (useRibbonLoad) opRibbonLoadOps(ctrl, lastTotalF, 2);
+      } else {
+        ctrl = opMovePad();
+      }
+      ctrl.push_back(interpOp());
+      for (const Op& op : hierarchyOps(false)) ctrl.push_back(op);
+      activityDirty = true;
     }
     padMovePending = false; regionsPending = false;
-    ctrl.push_back(interpOp());
-    for (const Op& op : hierarchyOps(false)) ctrl.push_back(op);
-    encode(enc, {{"ctrl", ctrl}}, ts);
+    if (o.sparse && activityDirty) {  // the design, the load or the regions changed outside the design step
+      ensureSparse();
+      writeBrickUniform();
+      for (const Op& op : activityOps(true)) ctrl.push_back(op);
+    }
+    activityDirty = false;
+    return ctrl;
+  }
+  void encodeControls(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
+    if (coarsePhase) { coarse->encodeControls(enc, ts); return; }
+    if (phase != InitPhase::Ready || !(padMovePending || regionsPending || (o.sparse && activityDirty))) return;
+    encode(enc, {{"ctrl", controlOps()}}, ts);
   }
 
   void encodeStep(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
     if (phase != InitPhase::Ready) throw std::logic_error("topopt::Solver: encodeStep before init has finished");
+    if (coarsePhase) {
+      if (coarseIter < uint64_t(o.coarseStart)) {
+        coarse->encodeStep(enc, ts);
+        encode(enc, {{"show", {opUpPhi(false)}}}, ts);
+        coarseIter++;
+        return;
+      }
+      encodeTakeover(enc, ts);
+    }
     encodeControls(enc, ts);
     const Program& pr = program(vIdx);
     encode(enc, {{"state", pr.state}, {"stats", pr.stats}, {"design", pr.design}, {"update", pr.hier}}, ts);
     vIdx ^= 1;
     iter++;
+  }
+
+  // one update with every kernel in a pass of its own (profiling)
+  std::vector<Solver::KernelSpan> encodeStepPerKernel(const wgpu::CommandEncoder& enc, const std::function<const wgpu::PassTimestampWrites*(size_t)>& ts) {
+    if (phase != InitPhase::Ready) throw std::logic_error("topopt::Solver: encodeStepPerKernel before init has finished");
+    if (coarsePhase) throw std::logic_error("topopt::Solver: encodeStepPerKernel during the coarse start");
+    std::vector<Solver::KernelSpan> spans;
+    auto run = [&](const char* phaseName, const Ops& list) {
+      for (const Op& op : list) {
+        wgpu::ComputePassDescriptor d;
+        d.label = phaseName;
+        if (ts) d.timestampWrites = ts(spans.size());
+        wgpu::ComputePassEncoder pass = enc.BeginComputePass(&d);
+        pass.SetPipeline(op.pipeline);
+        pass.SetBindGroup(0, op.bindGroup);
+        if (op.indirect) pass.DispatchWorkgroupsIndirect(op.indirect, op.indirectOffset);
+        else pass.DispatchWorkgroups(op.wx, op.wy, op.wz);
+        pass.End();
+        spans.push_back({phaseName, op.name, op.bytes, bool(op.indirect)});
+      }
+    };
+    if (padMovePending || regionsPending || (o.sparse && activityDirty)) run("ctrl", controlOps());
+    const Program& pr = program(vIdx);
+    run("state", pr.state); run("stats", pr.stats); run("design", pr.design); run("update", pr.hier);
+    vIdx ^= 1;
+    iter++;
+    return spans;
   }
 
   Stats statsFrom(const std::vector<float>& Sv) {
@@ -1319,6 +1706,12 @@ struct Solver::Impl {
     st.volFrac = double(Sv[b + 5]) / double(N);
     st.phiMean = double(Sv[b + 6]) / double(N);
     st.res = std::sqrt(std::max(double(Sv[b + 2]), 0.0)) / (fNorm != 0 ? fNorm : 1);
+    if (o.sparse) {
+      const double tol = o.gateEnergy * fv;
+      st.activeFraction = Sv[SL_SP_MODE + 3] > 0 ? double(Sv[SL_SP_MODE + 2]) / double(Sv[SL_SP_MODE + 3]) : 1;
+      st.sparseUpdates = uint64_t(Sv[SL_SP_MODE + 5]); st.denseUpdates = uint64_t(Sv[SL_SP_MODE + 6]);
+      st.voidError = tol > 0 ? double(Sv[SL_SP_MODE + 4]) / tol : 0;
+    }
     return st;
   }
 };
@@ -1335,6 +1728,7 @@ Solver::Solver(const wgpu::Device& device, Grid grid, const SolverParams& params
   s.loadVerifiedVariants();
   s.buildLevels();
   s.alloc();
+  if (s.o.sparse) s.ensureSparse();
   s.lmaxElem = elementBlockLmax(s.K0host);
   s.w1 = 0.56 * (3.160256 / s.lmaxElem);
   const double rho = 0.95 * s.lmaxElem, x1 = (5 + std::sqrt(5.0)) / 8, x2 = (5 - std::sqrt(5.0)) / 8;
@@ -1357,16 +1751,31 @@ void Solver::setParams(const SolverParams& p) {
   s.o = p;
   s.progs.clear();
   if (padChanged) s.updateLoadPad();
+  if (p.sparse) { s.ensureSparse(); s.activityDirty = true; }
+  if (s.coarsePhase) s.coarse->setParams(s.coarseParams());
 }
 
 void Solver::setScene(std::span<const Support> supports) { d_->setScene(supports); }
-void Solver::setLoad(const Load& load) { d_->setLoad(load); }
-void Solver::setPrimitives(std::span<const Primitive> primitives, const RegionOptions& options) { d_->setPrimitives(primitives, options); }
-void Solver::clearRegions() { d_->clearRegions(); }
+void Solver::setLoad(const Load& load) {
+  d_->setLoad(load);
+  if (d_->coarsePhase) d_->coarse->setLoad(load);
+}
+void Solver::setPrimitives(std::span<const Primitive> primitives, const RegionOptions& options) {
+  d_->setPrimitives(primitives, options);
+  if (d_->coarsePhase) {
+    const std::vector<Primitive> prims = d_->coarsePrims();
+    d_->coarse->setPrimitives(prims, options);
+  }
+}
+void Solver::clearRegions() {
+  d_->clearRegions();
+  if (d_->coarsePhase) d_->coarse->clearRegions();
+}
 void Solver::encodeControls(const wgpu::CommandEncoder& encoder, const PassTimestamps& ts) { d_->encodeControls(encoder, ts); }
 
 void Solver::init() {
   Impl& s = *d_;
+  s.startCoarse();
   if (s.slotsRb.pending()) { s.reinit = true; s.phase = Impl::InitPhase::Tight; return; }  // restart once the readback in flight is back
   s.startInit();
 }
@@ -1378,21 +1787,31 @@ void Solver::update() {
     if (s.reinit) s.startInit();
     else s.advanceInit(Sv);
   }
-  if (s.statsRb.take(Sv) && !Sv.empty() && s.haveCref) {
+  if (s.statsRb.take(Sv) && !Sv.empty() && s.haveCref && !s.coarsePhase) {
     s.stats = s.statsFrom(Sv);
     s.stats.iteration = s.statsIter;
     s.statsSerial++;
   }
+  if (s.coarse) {  // while the coarse grid runs the opening, the statistics are its statistics
+    const uint64_t before = s.coarse->statsSerial();
+    s.coarse->update();
+    if (s.coarsePhase && s.coarse->statsSerial() != before) {
+      s.stats = s.coarse->stats();
+      s.stats.coarse = true;
+      s.statsSerial++;
+    }
+  }
 }
 
-bool Solver::ready() const { return d_->phase == Impl::InitPhase::Ready; }
+bool Solver::ready() const { return d_->phase == Impl::InitPhase::Ready && (!d_->coarsePhase || d_->coarse->ready()); }
 void Solver::encodeStep(const wgpu::CommandEncoder& encoder, const PassTimestamps& ts) { d_->encodeStep(encoder, ts); }
-uint64_t Solver::iteration() const { return d_->iter; }
+uint64_t Solver::iteration() const { return d_->coarsePhase ? d_->coarseIter : d_->coarseDone + d_->iter; }
 
 void Solver::requestStats() {
   Impl& s = *d_;
+  if (s.coarsePhase) { s.coarse->requestStats(); return; }
   if (s.phase != Impl::InitPhase::Ready || s.statsRb.pending()) return;
-  s.statsIter = s.iter;
+  s.statsIter = s.coarseDone + s.iter;
   s.statsRb.request(s.device, s.S, SL_NSLOTS * 4);
 }
 const Stats& Solver::stats() const { return d_->stats; }
@@ -1405,6 +1824,10 @@ const wgpu::Buffer& Solver::displacement() const { return d_->vBufs[d_->vIdx]; }
 uint64_t Solver::displacementFloats() const { return d_->levels[0].nVec; }
 int Solver::levels() const { return int(d_->levels.size()); }
 std::vector<Solver::ShaderText> Solver::shaderSources() const { return d_->sources; }
-uint64_t Solver::bufferBytes() const { return d_->allocated; }
+uint64_t Solver::bufferBytes() const { return d_->allocated + (d_->coarse ? d_->coarse->bufferBytes() : 0); }
+std::vector<Solver::KernelSpan> Solver::encodeStepPerKernel(const wgpu::CommandEncoder& encoder,
+                                                            const std::function<const wgpu::PassTimestampWrites*(size_t)>& ts) {
+  return d_->encodeStepPerKernel(encoder, ts);
+}
 
 }  // namespace topopt

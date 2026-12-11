@@ -52,10 +52,20 @@ inline const Scene* findScene(const std::string& key) {
   return nullptr;
 }
 
+// Solver options that the demos share; a frontend sets them (command line, URL) before it creates a solver.
+struct DemoOptions {
+  bool sparse = true;     // sparse updates while the state is calm (SolverParams::sparse)
+  int coarseStart = 100;  // updates of the opening that run at half the resolution (SolverParams::coarseStart)
+  double gateEnergy = 0;  // > 0: the state accuracy below which the design moves (SolverParams::gateEnergy, default 1e-3)
+};
+inline DemoOptions& demoOptions() { static DemoOptions o; return o; }
+
 // Solver parameters of a scene. The footbridge needs f32 work vectors in the state solver, so it cannot share a
 // solver with the other scenes (f16Krylov is fixed at construction).
 inline topopt::SolverParams solverParams(const Scene& sc, topopt::SolverParams p = {}) {
   p.gamma = sc.gamma; p.volPenalty = sc.volPenalty; p.loadPad = sc.loadPad; p.f16Krylov = !sc.footbridge;
+  p.sparse = demoOptions().sparse; p.coarseStart = demoOptions().coarseStart;
+  if (demoOptions().gateEnergy > 0) p.gateEnergy = demoOptions().gateEnergy;
   return p;
 }
 

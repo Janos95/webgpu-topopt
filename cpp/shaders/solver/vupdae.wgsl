@@ -52,6 +52,9 @@ fn loadAt(ix: u32, iy: u32, iz: u32) -> vec3f {
   return vec3f(0.0, select(0.0, S[162u], code == iy + 1u), 0.0);
 #endif
 }
+#if SPARSE
+@group(0) @binding(11) var TILES: texture_2d<u32>;
+#endif
 #include "solver/inc/f16.wgsl"
 #if (F16_Z && !RIBBON) || (!F16_Z && RIBBON) || !UPDATE
 #include "solver/inc/elasticity.wgsl"
@@ -93,13 +96,22 @@ fn loadAndUpd(ix: i32, iy: i32, iz: i32, own: bool, alpha: f32, accFV: ptr<funct
   let m = nodeMask(&MASK, ux, uy, uz, P.nnx, P.nny);
   let idx = (uz * P.nny + uy) * P.stride + ux;
   var v = vec3f(VIN[idx], VIN[idx + P.nPlane], VIN[idx + 2u * P.nPlane]);
-#if !F16_Z && UPDATE
+#if !F16_Z && UPDATE && !SPARSE
   if (alpha != 0.0) { v += alpha * loadZRaw(ix, iy, iz); }
 #endif
-#if F16_Z
+#if F16_Z && !SPARSE
   if (alpha != 0.0) { v += alpha * loadZRaw(ix, iy, iz, nPlaneP, invScZ); }
 #endif
+#if !SPARSE
   v *= m;
+#endif
+  // sparse: MASK holds the active nodes only; the displacement outside stays as it is
+#if !F16_Z && UPDATE && SPARSE
+  if (alpha != 0.0) { v += alpha * loadZRaw(ix, iy, iz) * m; }
+#endif
+#if F16_Z && SPARSE
+  if (alpha != 0.0) { v += alpha * loadZRaw(ix, iy, iz, nPlaneP, invScZ) * m; }
+#endif
   if (own) {
 #if UPDATE
     VOUT[idx] = v.x; VOUT[idx + P.nPlane] = v.y; VOUT[idx + 2u * P.nPlane] = v.z;
@@ -112,8 +124,9 @@ fn loadAndUpd(ix: i32, iy: i32, iz: i32, own: bool, alpha: f32, accFV: ptr<funct
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let lx = lid.x; let ly = lid.y; let lidx = ly * 16u + lx;
-  let bx = i32(wid.x * 16u); let by = i32(wid.y * 16u);
-  let bz0 = i32(wid.z * ${BZ_U}); let bz1 = min(bz0 + ${BZ}, i32(P.nez));
+#include "solver/inc/tile.wgsl"
+  let bx = i32(tw.x * 16u); let by = i32(tw.y * 16u);
+  let bz0 = i32(tw.z * ${BZ_U}); let bz1 = min(bz0 + ${BZ}, i32(P.nez));
   let ex = bx + i32(lx); let ey = by + i32(ly);
   let validXY = (ex < i32(P.nex) && ey < i32(P.ney));
   let eXY = u32(ey) * P.nex + u32(ex);
@@ -198,7 +211,11 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
     workgroupBarrier();
   }
   if (lidx == 0u) {
+#if SPARSE
+    let wgIdx = tId;
+#else
     let wgIdx = (wid.z * nwg.y + wid.y) * nwg.x + wid.x;
+#endif
     PART[wgIdx] = vec4f(suX[0], suY[0], 0.0, 0.0);
   }
 }

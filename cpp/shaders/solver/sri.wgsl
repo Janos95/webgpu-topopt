@@ -62,11 +62,15 @@ fn loadCell(gx: i32, gy: i32, gz: i32, bx: i32, by: i32, bz0: i32, bz1: i32, sxy
   return p;
 }
 
+#if SPARSE
+@group(0) @binding(11) var TILES: texture_2d<u32>;
+#endif
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: vec3u) {
   let lx = lid.x; let ly = lid.y; let lidx = ly * 16u + lx;
-  let bx = i32(wid.x * 16u); let by = i32(wid.y * 16u);
-  let bz0 = i32(wid.z * ${BZ_DESIGN_U}); let bz1 = min(bz0 + ${BZ_DESIGN}, i32(P.nez));
+#include "solver/inc/tile.wgsl"
+  let bx = i32(tw.x * 16u); let by = i32(tw.y * 16u);
+  let bz0 = i32(tw.z * ${BZ_DESIGN_U}); let bz1 = min(bz0 + ${BZ_DESIGN}, i32(P.nez));
   let ex = bx + i32(lx); let ey = by + i32(ly);
   let validXY = (ex < i32(P.nex) && ey < i32(P.ney));
   let sxy = P.nex * P.ney;

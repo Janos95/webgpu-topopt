@@ -67,6 +67,13 @@ int main(int argc, char** argv) {
         else if (k == "sdsTau") params.sdsTau = v;
         else if (k == "phi0") params.phi0 = v;
         else if (k == "f16Krylov") params.f16Krylov = v != 0;
+        else if (k == "sparse") params.sparse = v != 0;
+        else if (k == "sparseRings") params.sparseRings = int(v);
+        else if (k == "sparsePeriod") params.sparsePeriod = int(v);
+        else if (k == "sparseMaxActive") params.sparseMaxActive = v;
+        else if (k == "sparseCalm") params.sparseCalm = v;
+        else if (k == "coarseStart") params.coarseStart = int(v);
+        else if (k == "gateEnergy") params.gateEnergy = v;
         else throw std::runtime_error("unknown param " + k);
         if (solver) solver->setParams(params);
       } else if (cmd == "support") {
@@ -140,6 +147,15 @@ int main(int argc, char** argv) {
         const topopt::Stats st = app::readStats(gpu, *solver);
         std::printf("update %llu: J %.6f  C %.6f  vol %.6f  per %.6f  volFrac %.4f  res %.3e\n", (unsigned long long)st.iteration, st.J, st.C, st.vol,
                     st.per, st.volFrac, st.res);
+        if (params.sparse)
+          std::printf("sparse updates %llu, dense updates %llu, active tiles %.1f%%\n", (unsigned long long)st.sparseUpdates, (unsigned long long)st.denseUpdates,
+                      100 * st.activeFraction);
+      } else if (cmd == "slots") {  // print scalar slots: slots i j k ...
+        const std::vector<float> Sv = gpu.readAs<float>(solver->scalarSlots(), 0, 4096);
+        std::printf("slots");
+        int i2;
+        while (s >> i2) std::printf("  [%d] %.6g", i2, double(Sv[size_t(i2)]));
+        std::printf("\n");
       } else if (cmd == "time") {
         int n = 1, blocks = 10; s >> n >> blocks;
         app::GpuTimer timer(gpu, 1);

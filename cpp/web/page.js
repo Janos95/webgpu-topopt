@@ -63,6 +63,9 @@ async function init() {
       showStatus();
     }
   };
+  // ?sparse=0: every update on the whole grid; ?coarse=N: the first N updates at half the resolution (0: none);
+  // ?gate=G: the relative energy error of the state below which the design moves (default 1e-3)
+  M._tp_set_options(qs.get('sparse') === '0' ? 0 : 1, qs.has('coarse') ? Math.max(0, +qs.get('coarse') || 0) : 100, Math.max(0, +qs.get('gate') || 0));
   M._tp_init(NY, sceneIndex, READBACK ? 1 : 0, qs.get('look') === 'classic' ? 1 : 0, TARGET_MS, MAXPIX, MANUAL_K);
 }
 

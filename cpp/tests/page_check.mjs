@@ -2,7 +2,7 @@
 // present a WebGPU canvas here): every scene starts and advances, the scene selector switches (also between the
 // footbridge and the other scenes, which use different solvers), dragging the load gizmo / a spline handle / the
 // clearance box changes the scene, and nothing is reported on the console.
-//   node cpp/tests/page_check.mjs [n=64] [outdir for screenshots]         needs the playwright package (npm install)
+//   node cpp/tests/page_check.mjs [n=64] [outdir for screenshots] [extra URL parameters]     needs playwright (npm install)
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
@@ -33,7 +33,9 @@ const dragBy = async (x, y, dx, dy) => {
   for (let i = 1; i <= 10; i++) { await page.mouse.move(box.x + x + dx * i / 10, box.y + y + dy * i / 10); await page.waitForTimeout(40); }
   await page.mouse.up();
 };
-await page.goto(`http://127.0.0.1:${server.address().port}/3d.html?readback=1&n=${n}`);
+// extra URL parameters as a third argument, e.g. "sparse=0&coarse=0"
+const extra = process.argv[4] ? '&' + process.argv[4] : '';
+await page.goto(`http://127.0.0.1:${server.address().port}/3d.html?readback=1&n=${n}${extra}`);
 for (const key of ['base', 'footbridge', 'deck', 'corners', 'footbridge']) {
   if (key !== 'base') await page.selectOption('#scene', key);
   await page.waitForTimeout(600);

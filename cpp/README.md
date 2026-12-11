@@ -72,6 +72,32 @@ otherwise the state solver stalls. The footbridge scene of the demos (`apps/comm
 deck through five draggable control points, a movable clearance box) is built from exactly this API; nothing about
 it is in the library.
 
+### Sparse updates and the coarse-to-fine start
+
+Two options of `SolverParams` shorten the way to a design without changing its equations. Both are off by default in
+the library and on in the demos (`apps/common/scenes.h`).
+
+- `sparse`: once a design has formed, most of the grid is void, and an update streams over all of it. With `sparse`,
+  an update whose state is calm (energy error below `sparseCalm` times the gate's tolerance, gate open) runs the
+  fine-level kernels of the state solver, the line search and the design step only on the tiles that touch the
+  active set: the 4^3-cell bricks that hold material and `sparseRings` bricks around them. Outside it the
+  displacement stays as it is and acts as boundary data. That is why this is used only in calm phases and never
+  for long: a dense update follows at least every `sparsePeriod` updates, whenever the gate closes, and whenever
+  the part of the energy error outside the active set exceeds `sparseVoidTol` times the gate's tolerance. (Frozen
+  void displacement ties the structure to an artificial foundation; while the state is being re-converged after a
+  move of the load or the regions, that slows the solve down instead of speeding it up.) The active set is rebuilt
+  on the GPU after a design step while sparse updates are in play; nothing is read back. `Stats::activeFraction`,
+  `sparseUpdates` and `denseUpdates` report what happened. The equations are those of the dense update.
+- `coarseStart = N`: the first N updates after `init()` run on a second solver of half the resolution (an eighth of
+  the cells). `phi()` shows that design, each coarse cell as eight cells; then the design and the displacement are
+  interpolated to the full grid, the prescribed regions and the load pad are imposed at full resolution, and the
+  updates continue there. `Stats::coarse` is true while the coarse grid runs. Needs grid sizes divisible by 8 (by 32
+  in x with regions); the coarse solver takes about an eighth of the memory on top.
+
+`tools/solver_trace.cpp` (`topopt_solver_trace`) records a scripted session per update (GPU time, gate, objective)
+and is what the numbers below were measured with; `tools/solver_profile.cpp` times every kernel of an update and
+reports how much of the grid is active.
+
 ### Things to know
 
 - `Solver::init()` and `Solver::requestStats()` submit small command buffers of their own, because they need
@@ -196,12 +222,13 @@ that specializes the files at run time: `#include "dir/file.wgsl"` (optionally w
 `#if / #elif / #else / #endif` over flags (`==`, `!=`, `!`, `&&`, `||`), and `${NAME}` substitution.
 
 - `shaders/render/`: one file per renderer shader, variants through `#if`.
-- `shaders/solver/`: one template per kernel family (37 files, e.g. `matres.wgsl` for the operator / residual
+- `shaders/solver/`: one template per kernel family (48 files, e.g. `matres.wgsl` for the operator / residual
   kernels, `bjac.wgsl` for the smoother, `vec.wgsl` for vector operations) plus shared code in `inc/` (the element
-  kernel, f16 packing, elasticity constants). A family's variants are selected by flags (`F16_X=1`, `MODE=...`), and
+  kernel, f16 packing, elasticity constants, the tile lookup of sparse dispatch). A family's variants are selected by flags (`F16_X=1`, `MODE=...`), and
   numbers that depend on the grid or the level (tile depths, scale slots, material constants) are `${...}`
   parameters that `src/solver.cpp` fills in.
-- `shaders/solver/variants.txt` lists the flag combinations that were checked against the reference results (81).
+- `shaders/solver/variants.txt` lists the flag combinations that were checked (111: the 81 of the port, which were
+  compared with the JavaScript solver, and those of the sparse updates and the coarse start).
   `src/solver.cpp` refuses to build a pipeline for a combination that is not listed: when a change needs a new
   one, read the expanded shader (`Solver::shaderSources()`), then add the line.
 
@@ -221,8 +248,10 @@ cpp/build/native/apps/glfw/topopt_window --scene footbridge --n 64 --selftest   
 
 `check.sh` runs the scripted sessions in `tests/cases/` (the four demo scenes at 64x32x32 for up to 300 updates, a
 load-pad drag, a spline drag and a clearance-box drag on the footbridge, regions next to a patch load, f16 and f32
-work vectors) and the recorder's 950 composited frames at 320x180, and compares hashes of the design, the scalar
-slots, the displacement and the frames with `tests/golden/`. The fingerprints are exact, so they only hold on the
+work vectors; the same kinds of session with sparse updates and with a coarse-to-fine start) and the recorder's 950
+composited frames at 320x180, and compares hashes of the design, the scalar slots, the displacement and the frames
+with `tests/golden/`. The sessions without `sparse` and `coarseStart` are the ones that were bit-identical to the
+JavaScript solver; they pin the plain update, which the two options leave untouched. The fingerprints are exact, so they only hold on the
 Dawn revision they were made with (the `ref` build above; `check.sh <build dir>` to use another directory) and
 were made on one GPU (NVIDIA, Vulkan). A different Dawn compiles the same WGSL to slightly different machine code:
 results then agree to rounding (1 of 255 levels on about 0.1% of the pixels of the studio look; the objective to

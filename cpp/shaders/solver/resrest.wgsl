@@ -1,4 +1,4 @@
-// Solver kernel family 'resrest'. Flags: F16_X, F16_B, F16_BC.
+// Solver kernel family 'resrest'. Flags: F16_X, F16_B, F16_BC, SPARSE (dispatched over the active tiles).
 // The $-braced names are numeric parameters; cpp/src/solver.cpp sets both.
 struct RestrictU {
   nexF: u32, neyF: u32, nezF: u32, nnxF: u32,
@@ -27,6 +27,9 @@ struct RestrictU {
 #endif
 #if F16_X
 @group(0) @binding(7) var<storage, read> S: array<f32>;
+#endif
+#if SPARSE
+@group(0) @binding(11) var TILES: texture_2d<u32>;
 #endif
 #include "solver/inc/f16.wgsl"
 #include "solver/inc/elasticity.wgsl"
@@ -99,13 +102,14 @@ fn loadNode(ix: i32, iy: i32, iz: i32, nPlaneFP: u32, invScX: f32) -> vec3f {
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: vec3u) {
   let lx = lid.x; let ly = lid.y; let lidx = ly * 16u + lx;
-  let cx0 = i32(wid.x * 7u);
-  let cy0 = i32(wid.y * 7u);
+#include "solver/inc/tile.wgsl"
+  let cx0 = i32(tw.x * 7u);
+  let cy0 = i32(tw.y * 7u);
 #if !F16_B || F16_BC
-  let cz0 = i32(wid.z * ${BZC_U});
+  let cz0 = i32(tw.z * ${BZC_U});
   let cz1 = min(cz0 + ${BZC}, i32(P.nnzC));
 #else
-  let cz0 = i32(wid.z * 4u);
+  let cz0 = i32(tw.z * 4u);
   let cz1 = min(cz0 + 4, i32(P.nnzC));
 #endif
   let bx = 2 * cx0 - 1;

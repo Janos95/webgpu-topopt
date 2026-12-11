@@ -24,6 +24,7 @@
 
 #include "topopt/types.h"
 
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -52,6 +53,25 @@ struct SolverParams {
   // prescribed plates under a distributed load (the footbridge) need f32: with f16 the Krylov iteration stalls.
   // Fixed at construction.
   bool f16Krylov = true;
+  // Sparse updates. Most of the grid is void once a design has formed. A sparse update runs the fine-level kernels of
+  // the state solver only on the tiles that touch the active set: the 4^3-cell bricks that hold material
+  // (phi > sparsePhiTol) and sparseRings bricks around them. Outside it the displacement stays as it is. A dense
+  // update, at least every sparsePeriod-th, moves the displacement of the void as well and measures how much of the
+  // state's energy error sits there; the following updates are sparse only while that is below sparseVoidTol times
+  // the gate's tolerance and at most sparseMaxActive of the tiles are active. The equations are those of the dense
+  // update; what changes is how often the void's part of the displacement is refreshed.
+  bool sparse = false;
+  int sparseRings = 2;
+  int sparsePeriod = 8;
+  double sparseMaxActive = 0.6;
+  double sparseVoidTol = 0.1;
+  double sparseCalm = 0.25;  // sparse updates only while the state's energy error is below this times the gate's tolerance
+  double sparsePhiTol = 1e-3;
+  // Coarse-to-fine start: the first coarseStart updates after init() run on a grid of half the resolution (an eighth
+  // of the cells, so they cost about a sixth); phi() shows that design, every coarse cell as eight cells. Then the
+  // design and the displacement are interpolated to this grid and the updates continue here. 0: off. Needs grid
+  // sizes divisible by 8 (by 32 in x with prescribed regions); otherwise the start is the ordinary one.
+  int coarseStart = 0;
 };
 
 // A prescribed region of the design, in domain units (height 1). Solid regions are held at phi = 1, void regions at
@@ -83,6 +103,13 @@ struct Stats {
   double phiMean = 0;   // mean(phi)
   double res = 0;       // relative residual of the state
   uint64_t iteration = 0;  // number of updates encoded when the stats were requested
+  // sparse updates (SolverParams::sparse): share of the fine-level tiles in the active set, how many updates ran
+  // sparse and dense so far, and the part of the energy error outside the active set at the last dense update,
+  // relative to the gate's tolerance
+  double activeFraction = 1;
+  uint64_t sparseUpdates = 0, denseUpdates = 0;
+  double voidError = 0;
+  bool coarse = false;  // the statistics are those of the half-resolution grid of a coarse-to-fine start
 };
 
 class Solver {
@@ -150,6 +177,13 @@ class Solver {
   std::vector<ShaderText> shaderSources() const;
   // GPU memory held in buffers, bytes
   uint64_t bufferBytes() const;
+  // One update like encodeStep, but with every kernel in a compute pass of its own, so that each can be timed:
+  // ts(i) supplies the timestamp writes of kernel i of the returned list. boundBytes is the total size of the buffers
+  // the kernel binds (an upper bound of what it reads and writes); gated kernels are dispatched indirectly and do
+  // nothing in updates where their group is switched off.
+  struct KernelSpan { std::string phase, kernel; uint64_t boundBytes = 0; bool gated = false; };
+  std::vector<KernelSpan> encodeStepPerKernel(const wgpu::CommandEncoder& encoder,
+                                              const std::function<const wgpu::PassTimestampWrites*(size_t)>& ts = nullptr);
 
  private:
   struct Impl;

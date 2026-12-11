@@ -44,6 +44,9 @@ struct SmoothU {
 #if DOT && F16_X
 @group(0) @binding(8) var<storage, read> S: array<f32>;
 #endif
+#if SPARSE
+@group(0) @binding(11) var TILES: texture_2d<u32>;
+#endif
 #include "solver/inc/f16.wgsl"
 #include "solver/inc/elasticity.wgsl"
 #include "solver/inc/element.wgsl"
@@ -161,11 +164,12 @@ fn loadNode(ix: i32, iy: i32, iz: i32, nPlaneP: u32, invScX: f32, ic0: u32, jc0:
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let lx = lid.x; let ly = lid.y; let lidx = ly * 16u + lx;
-  let bx = i32(wid.x * 15u); let by = i32(wid.y * 15u);
+#include "solver/inc/tile.wgsl"
+  let bx = i32(tw.x * 15u); let by = i32(tw.y * 15u);
 #if !F16_B || F16_XC || !PROLONG
-  let bz0 = i32(wid.z * ${BZ_U}); let bz1 = min(bz0 + ${BZ}, i32(P.nnz));
+  let bz0 = i32(tw.z * ${BZ_U}); let bz1 = min(bz0 + ${BZ}, i32(P.nnz));
 #else
-  let bz0 = i32(wid.z * 4u); let bz1 = min(bz0 + 4, i32(P.nnz));
+  let bz0 = i32(tw.z * 4u); let bz1 = min(bz0 + 4, i32(P.nnz));
 #endif
   let ex = bx - 1 + i32(lx); let ey = by - 1 + i32(ly);
   let validXY = (ex >= 0 && ex < i32(P.nex) && ey >= 0 && ey < i32(P.ney));
@@ -448,7 +452,11 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
     workgroupBarrier();
   }
   if (lidx == 0u) {
+#if SPARSE
+    let wgIdx = tId;
+#else
     let wgIdx = (wid.z * nwg.y + wid.y) * nwg.x + wid.x;
+#endif
     PART[wgIdx] = vec4f(sh1x[0], sh1y[0], sh2x[0], sh2y[0]);
   }
 #endif

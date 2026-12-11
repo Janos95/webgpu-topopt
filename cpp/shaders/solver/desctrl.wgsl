@@ -8,6 +8,9 @@ struct CtrlU {
 @group(0) @binding(1) var<storage, read_write> S: array<f32>;
 @group(0) @binding(2) var<storage, read> TBL: array<vec4u>;
 @group(0) @binding(3) var<storage, read_write> IND: array<vec4u>;
+#if SPARSE
+@group(0) @binding(4) var<storage, read> COUNTS: array<u32>;
+#endif
 var<workgroup> wMask: u32;
 
 @compute @workgroup_size(64)
@@ -34,15 +37,32 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     var m = 0u;
     if (runDes)  { m |= (1u << 0u); }
     if (runDobj) { m |= (1u << 1u); }
+#if SPARSE
+    // the line search and the step: on the whole grid (group 7) or on the active tiles (group 8, S[210] says which)
+    if (runDes) { m |= select(1u << 7u, 1u << 8u, S[210u] > 0.5); }
+    // the rebuild of the active set after the design step (group 9): S[211] says whether it is wanted
+    if (runDes && S[211u] > 0.5) { m |= 1u << 9u; }
+#endif
     wMask = m;
   }
   workgroupBarrier();
   let mask = wMask;
   for (var i = lid; i < P.nSlots; i += 64u) {
     let e = TBL[i];
-    if (e.w != 2u) {
+#if !SPARSE
+    if ((e.w & 255u) < 2u) {
       let en = ((mask >> e.w) & 1u) != 0u;
       IND[i] = select(vec4u(0u), vec4u(e.xyz, 0u), en);
     }
+#else
+    let grp = e.w & 255u;
+    if (grp < 2u || (grp >= 7u && grp <= 9u)) {
+      let en = ((mask >> grp) & 1u) != 0u;
+      let slot = e.w >> 8u;
+      var sz = e.xyz;
+      if (slot != 0u) { sz = vec3u(COUNTS[slot - 1u], 1u, 1u); }
+      IND[i] = select(vec4u(0u), vec4u(sz, 0u), en);
+    }
+#endif
   }
 }

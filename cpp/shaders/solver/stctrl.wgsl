@@ -16,10 +16,18 @@ fn main(@builtin(local_invocation_index) lid: u32) {
   }
   workgroupBarrier();
   let run = (wRun != 0u);
+#if SPARSE
+  // a sparse update takes one state step; when it leaves the gate closed, the next update is a dense one
+  let sparse = S[200u] > 0.5;
+#endif
   for (var i = lid; i < P.nSlots; i += 64u) {
     let e = TBL[i];
-    if (e.w == 2u) {
+    if ((e.w & 255u) == 2u) {
+#if SPARSE
+      IND[i] = select(vec4u(0u), vec4u(e.xyz, 0u), run && !sparse);
+#else
       IND[i] = select(vec4u(0u), vec4u(e.xyz, 0u), run);
+#endif
     }
   }
 }

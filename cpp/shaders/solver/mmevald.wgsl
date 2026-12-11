@@ -35,11 +35,15 @@ fn cand4(p: f32, d: f32, s: vec4f) -> vec4f {
   return vec4f(p) + clamp(s * d, vec4f(-P.mv), vec4f(P.mv));
 }
 
+#if SPARSE
+@group(0) @binding(11) var TILES: texture_2d<u32>;
+#endif
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let lx = lid.x; let ly = lid.y; let lidx = ly * 16u + lx;
-  let bx = wid.x * 16u; let by = wid.y * 16u;
-  let bz0 = wid.z * ${BZ_DESIGN_U}; let bz1 = min(bz0 + ${BZ_DESIGN_U}, P.nez);
+#include "solver/inc/tile.wgsl"
+  let bx = tw.x * 16u; let by = tw.y * 16u;
+  let bz0 = tw.z * ${BZ_DESIGN_U}; let bz1 = min(bz0 + ${BZ_DESIGN_U}, P.nez);
   let ex = bx + lx; let ey = by + ly;
   let validXY = (ex < P.nex && ey < P.ney);
   let sxy = P.nex * P.ney;
@@ -128,7 +132,11 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
     workgroupBarrier();
   }
   if (lidx == 0u) {
+#if SPARSE
+    let wgIdx = tId;
+#else
     let wgIdx = (wid.z * nwg.y + wid.y) * nwg.x + wid.x;
+#endif
     PART[wgIdx] = shRed[0];
   }
 }

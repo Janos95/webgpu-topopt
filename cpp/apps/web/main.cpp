@@ -294,6 +294,12 @@ void frame(double now) {
 extern "C" {
 
 // ny: grid 2ny x ny x ny. readback: draw through a 2D canvas (headless browsers without a GPU swap chain).
+// solver options of the page (?sparse=, ?coarse=, ?gate=); call before tp_init
+EMSCRIPTEN_KEEPALIVE void tp_set_options(int sparse, int coarseStart, double gateEnergy) {
+  app::demoOptions().sparse = sparse != 0;
+  app::demoOptions().coarseStart = coarseStart;
+  app::demoOptions().gateEnergy = gateEnergy;
+}
 EMSCRIPTEN_KEEPALIVE void tp_init(int ny, int sceneIndex, int readback, int classic, double budget, double maxpix, double manualK) {
   A = new WebApp;
   A->grid = {uint32_t(2 * ny), uint32_t(ny), uint32_t(ny)};

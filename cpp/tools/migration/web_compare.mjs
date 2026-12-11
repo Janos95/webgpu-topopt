@@ -73,7 +73,8 @@ async function dragBy(page, x, y, dx, dy, steps) {
 }
 async function script(kind) {
   const t0 = Date.now(), cps = [], notes = [];
-  const { page, log } = await open(kind, `readback=1${nArg === 'default' ? '' : `&n=${nArg}`}&k=1&scene=${scene}`);
+  // the C++ page runs the plain solver here (no sparse updates, no coarse start): that is what the JS page was
+  const { page, log } = await open(kind, `readback=1${nArg === 'default' ? '' : `&n=${nArg}`}&k=1&scene=${scene}&sparse=0&coarse=0`);
   const tInit = (Date.now() - t0) / 1000;
   await frames(page, U);
   await checkpoint(page, `after ${U} frames`, cps);

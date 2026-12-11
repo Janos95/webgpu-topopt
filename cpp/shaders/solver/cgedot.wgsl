@@ -23,6 +23,9 @@ struct CgEnergyU {
 @group(0) @binding(7) var<storage, read_write> POUT: array<u32>;
 #endif
 @group(0) @binding(8) var<storage, read_write> PART: array<vec4f>;
+#if SPARSE
+@group(0) @binding(11) var TILES: texture_2d<u32>;
+#endif
 #include "solver/inc/f16.wgsl"
 #include "solver/inc/elasticity.wgsl"
 #include "solver/inc/element.wgsl"
@@ -65,8 +68,9 @@ var<workgroup> suZ: array<f32, 578>;
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let lx = lid.x; let ly = lid.y; let lidx = ly * 16u + lx;
-  let bx = i32(wid.x * 16u); let by = i32(wid.y * 16u);
-  let bz0 = i32(wid.z * ${BZ_U}); let bz1 = min(bz0 + ${BZ}, i32(P.nez));
+#include "solver/inc/tile.wgsl"
+  let bx = i32(tw.x * 16u); let by = i32(tw.y * 16u);
+  let bz0 = i32(tw.z * ${BZ_U}); let bz1 = min(bz0 + ${BZ}, i32(P.nez));
   let ex = bx + i32(lx); let ey = by + i32(ly);
   let validXY = (ex < i32(P.nex) && ey < i32(P.ney));
   let eXY = u32(ey) * P.nex + u32(ex);
@@ -187,7 +191,11 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
     workgroupBarrier();
   }
   if (lidx == 0u) {
+#if SPARSE
+    let wgIdx = tId;
+#else
     let wgIdx = (wid.z * nwg.y + wid.y) * nwg.x + wid.x;
+#endif
     PART[wgIdx] = vec4f(suX[0], suY[0], 0.0, 0.0);
   }
 }

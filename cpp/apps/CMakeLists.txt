@@ -24,6 +24,12 @@ if(TOPOPT_BUILD_TOOLS)
 
   add_executable(topopt_footbridge_dump ../tools/footbridge_dump.cpp)
   target_link_libraries(topopt_footbridge_dump PRIVATE topopt_native)
+
+  add_executable(topopt_solver_profile ../tools/solver_profile.cpp)
+  target_link_libraries(topopt_solver_profile PRIVATE topopt_native)
+
+  add_executable(topopt_solver_trace ../tools/solver_trace.cpp)
+  target_link_libraries(topopt_solver_trace PRIVATE topopt_native)
 endif()
 
 if(TOPOPT_BUILD_APPS)

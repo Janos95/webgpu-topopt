@@ -1,0 +1,69 @@
+// Solver kernel family 'spmode': decides at the start of an update whether its state step runs on the active tiles
+// only (sparse) or on the whole grid (dense), and sets the dispatch sizes of those kernels.
+// Sparse needs: few enough active tiles; the part of the energy error r.z that sat outside the active set at the last
+// dense step small against the gate's tolerance; an open gate in the last update; and a dense step at most `period`
+// updates ago.
+// TBL entry: (x, y, z, group | (list slot + 1) << 8). With a list slot the dispatch is (COUNTS[slot], 1, 1).
+struct ModeU {
+  nSlots: u32, gslot: u32, ffslot: u32, gmax: f32,
+  period: u32, nodeTiles: u32, maxFrac: f32, voidTol: f32,
+  sPrevOpen: u32, calm: f32, p1: u32, p2: u32,
+};
+@group(0) @binding(0) var<uniform> P: ModeU;
+@group(0) @binding(1) var<storage, read_write> S: array<f32>;
+@group(0) @binding(2) var<storage, read> TBL: array<vec4u>;
+@group(0) @binding(3) var<storage, read_write> IND: array<vec4u>;
+@group(0) @binding(4) var<storage, read> COUNTS: array<u32>;
+var<workgroup> wMask: u32;
+
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_index) lid: u32) {
+  if (lid == 0u) {
+    let nAct = COUNTS[0];
+    var eligible = f32(nAct) <= P.maxFrac * f32(P.nodeTiles);
+    for (var k = 0u; k < 8u; k++) { eligible = eligible && COUNTS[k] <= 65535u; }
+    let voidOk = S[204u] <= P.voidTol * P.gmax * S[P.ffslot];
+    let since = S[201u];
+    // synced: the last dense update copied its displacement into the other buffer of the ping-pong pair, so both
+    // agree outside the active set
+    let synced = S[207u] > 0.5;
+    // and the gate was open after the first state step of the last update: a state that is being re-converged
+    // (after a move of the load or the regions) gets dense updates with their second state step
+    let lastOpen = S[161u] < 0.5;
+    // and a calm state: the energy error of the last update well inside the gate. Outside the active set the
+    // displacement is frozen between dense updates, which is harmless only while the state hardly changes.
+    let calm = S[P.gslot] <= P.calm * P.gmax * S[P.ffslot];
+    let sparse = eligible && synced && voidOk && lastOpen && calm && (since + 1.0 < f32(P.period));
+    // (the copy costs a pass over the displacement: only when the next update could be sparse)
+    let wantSync = eligible && voidOk && lastOpen && calm;
+    if (!sparse) { S[207u] = select(0.0, 1.0, wantSync); }
+    let wasSparse = S[200u] > 0.5;
+    S[200u] = select(0.0, 1.0, sparse);
+    S[201u] = select(0.0, since + 1.0, sparse);
+    S[202u] = f32(nAct);
+    S[203u] = f32(P.nodeTiles);
+    // the design step's line search and step run on the active tiles in sparse updates (their lists are fresh then)
+    S[210u] = select(0.0, 1.0, sparse);
+    if (sparse) { S[205u] += 1.0; } else { S[206u] += 1.0; }
+    if (wasSparse != sparse) { S[P.sPrevOpen] = 1.0; }  // the search direction of the other mode is not carried over
+    var m = select(1u << 3u, 1u << 4u, sparse);
+    if (!sparse && wantSync) { m |= 1u << 5u; }
+    // The active set is rebuilt after this update's design step when it is in use or about to be, and while the grid
+    // is still dense (to notice when the void has formed); not while the state is being re-converged.
+    S[211u] = select(0.0, 1.0, !eligible || sparse || wantSync);
+    wMask = m;
+  }
+  workgroupBarrier();
+  let mask = wMask;
+  for (var i = lid; i < P.nSlots; i += 64u) {
+    let e = TBL[i];
+    let grp = e.w & 255u;
+    if (grp >= 3u && grp <= 5u) {
+      let en = ((mask >> grp) & 1u) != 0u;
+      let slot = e.w >> 8u;
+      var sz = e.xyz;
+      if (slot != 0u) { sz = vec3u(COUNTS[slot - 1u], 1u, 1u); }
+      IND[i] = select(vec4u(0u), vec4u(sz, 0u), en);
+    }
+  }
+}

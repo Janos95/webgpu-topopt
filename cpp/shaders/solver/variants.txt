@@ -79,3 +79,38 @@ vupdae F16_Z=0 RIBBON=1 UPDATE=0
 vupdae F16_Z=0 RIBBON=1 UPDATE=1
 vupdae F16_Z=1 RIBBON=0 UPDATE=1
 vupdae F16_Z=1 RIBBON=1 UPDATE=1
+# sparse stepping (the state step on the active tiles only)
+brickscan
+brickdil
+nodemask
+tilelist
+spmode
+redvoid
+zerou
+copyu
+stctrl SPARSE=1
+matres F16_X=0 F16_Z=1 JAC0=1 LOAD=L MODE=resid SPARSE=1
+matres F16_X=0 F16_Z=0 JAC0=1 LOAD=L MODE=resid SPARSE=1
+matres F16_X=0 F16_Z=1 JAC0=1 LOAD=RL MODE=resid SPARSE=1
+matres F16_X=0 F16_Z=0 JAC0=1 LOAD=RL MODE=resid SPARSE=1
+resrest F16_B=0 F16_BC=1 F16_X=1 SPARSE=1
+resrest F16_B=0 F16_BC=0 F16_X=0 SPARSE=1
+bjac DOT=1 F16_B=0 F16_X=1 F16_XC=1 F16_Y=1 PROLONG=1 SPARSE=1
+bjac DOT=1 F16_B=0 F16_X=0 F16_XC=0 F16_Y=0 PROLONG=1 SPARSE=1
+cgedot F16_P=1 F16_Z=1 SPARSE=1
+cgedot F16_P=0 F16_Z=0 SPARSE=1
+vupdae F16_Z=1 RIBBON=0 SPARSE=1 UPDATE=1
+vupdae F16_Z=0 RIBBON=0 SPARSE=1 UPDATE=1
+vupdae F16_Z=1 RIBBON=1 SPARSE=1 UPDATE=1
+vupdae F16_Z=0 RIBBON=1 SPARSE=1 UPDATE=1
+# coarse-to-fine start
+upphi MODE=const
+upphi MODE=linear
+upv
+# sparse design step
+desctrl SPARSE=1
+mmevald SPARSE=1
+sri MASK=0 SPARSE=1
+sri MASK=1 SPARSE=1
+sri MASK=2 SPARSE=1
+tcopyc SPARSE=1

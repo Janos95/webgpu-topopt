@@ -1,0 +1,13 @@
+hash u0000 phi 8048e88cbc0d4383 slots befaaf8b123b2a7b displacement 0bb0614eec3e6d6f
+hash u0001 phi 8bee4b404726ab43 slots 0891426a9138e12e displacement 8a568b7969907817
+hash u0002 phi 8bee4b404726ab43 slots 4ee6b98ad3c54849 displacement 4584a9275fc50b59
+hash u0010 phi b25ddf1ffb9c63d0 slots 3ab2ec5799bbbf67 displacement 95a892b28037a06f
+hash u0050 phi d4f5836e0f503e58 slots d410e34d411857ad displacement 4100d54862b0b6cb
+hash u0100 phi d20245ddf8f298c2 slots f9528f965df24fa4 displacement 88aa274b5c07f8b5
+hash u0200 phi 89199396277d538b slots 79241ed6b6cc66ff displacement 4e3924034887f71d
+hash spline0006 phi afde985446389a93 slots 3f13f84545b46837 displacement c7338a10a6c6ab07
+hash spline0012 phi 65ba5be24fa870ef slots c245342122d14dfc displacement 37685eb26e01b207
+hash splinedone phi 0339c7d2f013807f slots 28e81971a1842d10 displacement ed20d03795d8c091
+hash box0006 phi 6f3f7c7383468cf1 slots dfcf3392d7ec270d displacement 9995c83cedc3f072
+hash box0012 phi ac1e6299714de04d slots 4bee8bc590a6156d displacement 5abd8f70f1a68c52
+hash after phi 19ec8c0d62737166 slots bd4487eb3b742bda displacement 4c90ab1f2bae1726

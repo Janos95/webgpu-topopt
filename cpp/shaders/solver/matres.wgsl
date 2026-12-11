@@ -1,4 +1,6 @@
-// Solver kernel family 'matres'. Flags: MODE (matvec | resid), LOAD (B | L | RL), JAC0, F16_X, F16_Z.
+// Solver kernel family 'matres'. Flags: MODE (matvec | resid), LOAD (B | L | RL), JAC0, F16_X, F16_Z, SPARSE.
+// SPARSE: dispatched over the active tiles; MASK is the mask of the active nodes, and X is read as it is (its fixed
+// directions hold zeros), so that the frozen values outside the active set enter the residual.
 // The $-braced names are numeric parameters; cpp/src/solver.cpp sets both.
 struct GridU {
   nex: u32, ney: u32, nez: u32, nnx: u32,
@@ -63,6 +65,9 @@ fn loadAt(ix: u32, iy: u32, iz: u32) -> vec3f {
 #if LOAD != B
 }
 #endif
+#if SPARSE
+@group(0) @binding(11) var TILES: texture_2d<u32>;
+#endif
 #include "solver/inc/f16.wgsl"
 #if (F16_Z && LOAD == L) || (!F16_Z && LOAD != L) || !JAC0
 #include "solver/inc/elasticity.wgsl"
@@ -116,10 +121,15 @@ fn loadNode(ix: i32, iy: i32, iz: i32) -> vec3f {
 fn loadNode(ix: i32, iy: i32, iz: i32, nPlaneP: u32, invScX: f32) -> vec3f {
 #endif
   if (ix < 0 || ix >= i32(P.nnx) || iy < 0 || iy >= i32(P.nny) || iz < 0 || iz >= i32(P.nnz)) { return vec3f(0.0); }
-  let m = nodeMask(&MASK, u32(ix), u32(iy), u32(iz), P.nnx, P.nny);
-#if !F16_X
-  return loadXRaw(ix, iy, iz) * m;
+#if SPARSE
+  return loadXRaw(ix, iy, iz);
 #else
+  let m = nodeMask(&MASK, u32(ix), u32(iy), u32(iz), P.nnx, P.nny);
+#endif
+#if !F16_X && !SPARSE
+  return loadXRaw(ix, iy, iz) * m;
+#endif
+#if F16_X
   return loadXRaw(ix, iy, iz, nPlaneP, invScX) * m;
 #endif
 }
@@ -127,8 +137,9 @@ fn loadNode(ix: i32, iy: i32, iz: i32, nPlaneP: u32, invScX: f32) -> vec3f {
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: vec3u) {
   let lx = lid.x; let ly = lid.y; let lidx = ly * 16u + lx;
-  let bx = i32(wid.x * 15u); let by = i32(wid.y * 15u);
-  let bz0 = i32(wid.z * ${BZ_U}); let bz1 = min(bz0 + ${BZ}, i32(P.nnz));
+#include "solver/inc/tile.wgsl"
+  let bx = i32(tw.x * 15u); let by = i32(tw.y * 15u);
+  let bz0 = i32(tw.z * ${BZ_U}); let bz1 = min(bz0 + ${BZ}, i32(P.nnz));
   let ex = bx - 1 + i32(lx); let ey = by - 1 + i32(ly);
   let validXY = (ex >= 0 && ex < i32(P.nex) && ey >= 0 && ey < i32(P.ney));
   let eXY = u32(max(ey, 0)) * P.nex + u32(max(ex, 0));
