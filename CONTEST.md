@@ -13,6 +13,7 @@ Measured on the local RTX 4070 Ti SUPER at 512x256x256, baseline = 2beff76 with 
 | settled J (150 more state updates) | 5.6781 -> 5.6507 | 4.7114 -> 4.6940 | 4.4168 -> 4.3161 | 4.5079 -> 4.4985 |
 | page, headless Chromium: updates/s on the full grid | | 24 -> 74 to 118 | | 24 -> 56 to 74 |
 | page: frames/s | | 24 to 27 -> 60 | | 24 to 31 -> 60 |
+| page, during a 2 s drag of the load: frames/s; updates/s | | 18 to 28 -> 58 to 62; 13 to 25 -> 143 to 356 | | |
 
 (Wall-clock of the baseline: its whole run of three sessions with start-up and settling took 82 / 83 / 85 / 124 s,
 the entry's 18 / 21 / 25 / 27 s; the per-session figures of the baseline are estimates from those, the entry's are
@@ -235,6 +236,16 @@ error stays between 20% and 100% of the tolerance. The settled J in the tables i
 | footbridge: updates/s, coarse grid / full grid | 38 to 44 / 24 | 141 to 225 / 56 to 74 |
 | footbridge: update number after 14 s | 383 | 1013 |
 | time from navigation to the first update | 2.3 to 2.8 s | 2.8 s |
+
+A drag of the load on the page (`scratch/fable/contest/drag.mjs`: corners at 512x256x256, the load's handle pulled
+down for 2 s after 330 updates, then released):
+
+| | 2beff76 | entry |
+| --- | --- | --- |
+| during the drag: frames/s | 18 to 28 | 58 to 62 |
+| during the drag: updates/s | 13 to 25 (full grid) | 143 to 356 (coarse grid) |
+| in the 4 s after the release: frames/s | 19 to 25 | 54 to 62 |
+| in the 4 s after the release: updates/s | 20 to 28 | 229 on the coarse grid for 0.5 s, then 88 to 129 on the full grid |
 
 One change of the page itself is in these figures: its frame-rate window now starts when the scene is ready. Before,
 the first window included the frames of the set-up, which read as dropped frames and cut the GPU budget per frame
