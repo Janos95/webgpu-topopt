@@ -473,9 +473,8 @@ function drawFootbridgeUI(g) {
   }
   if (!gizmoUsed && F.handles.length) {
     const midH = F.handles[Math.floor(F.handles.length / 2)];
-    const topRef = fb.loadGlyph?.rail?.length
-      ? project(F.B, fb.loadGlyph.rail[Math.floor(fb.loadGlyph.rail.length / 2)])
-      : null;
+    const lgA = fb.loadGlyph?.arrows;
+    const topRef = lgA?.length ? project(F.B, lgA[Math.floor(lgA.length / 2)].tail) : null;
     const x = (topRef || midH.screen)[0], y = (topRef ? topRef[1] - 28 : midH.screen[1] - 42);
     const text = 'Drag handles to curve deck or move clearance box';
     g.font = '600 13px system-ui, sans-serif'; const tw = g.measureText(text).width;

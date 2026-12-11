@@ -61,7 +61,7 @@ export function sampleSpline(pts, segments = 32) {
 }
 
 // Sample a distributed-load glyph along the spline centerline with even world-space arc-length spacing.
-// Arrows point straight down (-y) toward the walkway, with tails joined by a smooth top rail.
+// Arrows point straight down (-y) toward the walkway; `withRail` also joins their tails by a smooth top rail (off).
 // Arrow length scales gently as refLength / length (proportional to load per unit length for constant totalF).
 export function sampleDistributedLoad(points, {
   spacing = 0.13,
@@ -71,6 +71,7 @@ export function sampleDistributedLoad(points, {
   refLength = 1.96,
   proportional = true,
   substeps = 128,
+  withRail = false,
 } = {}) {
   const dense = sampleSpline(points, substeps);
   const cum = new Float64Array(dense.length);
@@ -126,11 +127,11 @@ export function sampleDistributedLoad(points, {
   // Main rail connects all full-opacity arrows; if the outermost pair is fading in during a drag,
   // its two outer connecting rail bays carry the exact same alpha so every arrow tail always joins the rail cleanly.
   const kSolid = (kMax > 0 && outerAlpha < 0.999) ? kMax - 1 : kMax;
-  const rail = kSolid >= 0
+  const rail = withRail && kSolid >= 0
     ? sampleRailSeg(0.5 * L - kSolid * spacing, 0.5 * L + kSolid * spacing)
     : [];
   const outerRails = [];
-  if (kMax > kSolid && outerAlpha > 0.02) {
+  if (withRail && kMax > kSolid && outerAlpha > 0.02) {
     outerRails.push({ pts: sampleRailSeg(0.5 * L - kMax * spacing, 0.5 * L - kSolid * spacing), alpha: outerAlpha });
     outerRails.push({ pts: sampleRailSeg(0.5 * L + kSolid * spacing, 0.5 * L + kMax * spacing), alpha: outerAlpha });
   }
