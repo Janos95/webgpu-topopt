@@ -22,6 +22,13 @@ done**: large rearrangements of the design run on the half-resolution grid, and 
    rebuilt after every 4th sparse update, sparse whenever the gate is open): safe now because the full grid no longer
    sees large moves.
 
+5. **No state step where the state is far more accurate than needed** (`stateEvery`, demos: 3). In quiet phases one
+   CG step per update keeps the state's energy error at a thousandth (cantilever) to a tenth (corners) of the gate's
+   tolerance. A sparse update whose last measured error is below a twentieth of the tolerance takes the design step
+   alone (with the element energies of the unchanged displacement in the new stiffness); at most two updates in a row
+   do so. On base and corners this is 60 to 75% of the full-grid updates, each about half the work; the objective's
+   course is the same to four digits (settled J base 5.6510 -> 5.6509, corners 4.6918 -> 4.6927).
+
 One adjustment of the coarse grid's regions, for equivalence of the designs (`coarseVoidStrip`, demos: 4): on the
 coarse grid the void kept above a ribbon reaches at least four coarse cells beyond the ribbon's edges. Without it the
 half-resolution grid grows an arch beside and above the footbridge deck when the clearance box is pushed under it (the

@@ -74,7 +74,7 @@ struct FootbridgeScript {
   }
 };
 
-struct Row { double ms = 1e30; bool closed = false, design = false, sparse = false; double J = 0, C = 0, vol = 0, per = 0, volFrac = 0, gate = 0, active = 1, voidErr = 0, step = 0, scale = 0; bool coarse = false; };
+struct Row { double ms = 1e30; bool closed = false, design = false, sparse = false; double J = 0, C = 0, vol = 0, per = 0, volFrac = 0, gate = 0, active = 1, voidErr = 0, step = 0, scale = 0; bool coarse = false, skip = false; };
 
 }  // namespace
 
@@ -133,6 +133,8 @@ int main(int argc, char** argv) {
       else if (name == "mmMove") params.mmMove = v;
       else if (name == "sparseMaxActive") params.sparseMaxActive = v;
       else if (name == "sparseRebuild") params.sparseRebuild = int(v);
+      else if (name == "stateEvery") params.stateEvery = int(v);
+      else if (name == "stateSkipTol") params.stateSkipTol = v;
       else if (name == "voidMovesOnFullGrid") params.voidMovesOnFullGrid = v != 0;
       else if (name == "coarseVoidStrip") params.coarseVoidStrip = v;
       else if (name == "coarseStart2") params.coarseStart2 = int(v);
@@ -235,7 +237,8 @@ int main(int argc, char** argv) {
           r.sparse = S[200] > 0.5;
           r.active = S[203] > 0 ? double(S[202]) / double(S[203]) : 1;
           r.voidErr = params.gateEnergy * fv > 0 ? double(S[204]) / (params.gateEnergy * fv) : 0;
-          r.step = S[262]; r.scale = S[126];  // the design step taken (trial length times scale) and the scale after it
+          r.step = S[262]; r.scale = S[126];
+          r.skip = S[212] > 0.5;  // the update had no state step  // the design step taken (trial length times scale) and the scale after it
         }
         pending.clear();
         pendingActive.clear();
@@ -244,12 +247,12 @@ int main(int argc, char** argv) {
     }
     if (!a.out.empty()) {
       std::ofstream f(a.out);
-      f << "u\tms\tclosed\tdesign\tJ\tC\tvol\tper\tvolFrac\tgate\tsparse\tactive\tvoidErr\tstep\tscale\tcoarse\n";
+      f << "u\tms\tclosed\tdesign\tJ\tC\tvol\tper\tvolFrac\tgate\tsparse\tactive\tvoidErr\tstep\tscale\tcoarse\tskip\n";
       char line[320];
       for (size_t u = 0; u < rows.size(); u++) {
         const Row& r = rows[u];
-        std::snprintf(line, sizeof line, "%zu\t%.4f\t%d\t%d\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.4g\t%d\t%.4f\t%.4g\t%.4g\t%.4g\t%d\n", u, r.ms, int(r.closed), int(r.design), r.J,
-                      r.C, r.vol, r.per, r.volFrac, r.gate, int(r.sparse), r.active, r.voidErr, r.step, r.scale, int(r.coarse));
+        std::snprintf(line, sizeof line, "%zu\t%.4f\t%d\t%d\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.4g\t%d\t%.4f\t%.4g\t%.4g\t%.4g\t%d\t%d\n", u, r.ms, int(r.closed), int(r.design), r.J,
+                      r.C, r.vol, r.per, r.volFrac, r.gate, int(r.sparse), r.active, r.voidErr, r.step, r.scale, int(r.coarse), int(r.skip));
         f << line;
       }
     }

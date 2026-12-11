@@ -68,6 +68,12 @@ struct SolverParams {
   double sparseCalm = 0.25;  // sparse updates only while the state's energy error is below this times the gate's tolerance
   double sparsePhiTol = 1e-3;
   int sparseRebuild = 1;     // the active set is rebuilt after every sparseRebuild-th sparse update of a series
+  // State step only every stateEvery-th update while the state is far more accurate than the design step needs: a
+  // sparse update whose energy error (of the last state step) is below stateSkipTol times the gate's tolerance
+  // leaves the state step out and only takes the design step, with the element energies of the unchanged
+  // displacement in the new stiffness. At most stateEvery - 1 updates in a row do so. 1: every update has its state step.
+  int stateEvery = 1;
+  double stateSkipTol = 0.05;
   // Coarse-to-fine start: the first coarseStart updates after init() run on a grid of half the resolution (an eighth
   // of the cells, so they cost about a sixth); phi() shows that design, every coarse cell as eight cells. Then the
   // design and the displacement are interpolated to this grid and the updates continue here. 0: off. Needs grid

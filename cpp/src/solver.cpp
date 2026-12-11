@@ -42,10 +42,14 @@ constexpr uint32_t IND_DESIGN = 0, IND_DOBJ = 1, IND_STATE2 = 2;
 constexpr uint32_t IND_DENSE = 3, IND_SPARSE = 4, IND_SYNC = 5;
 constexpr uint32_t IND_STEP_DENSE = 7, IND_STEP_SPARSE = 8;  // line search and design step on the whole grid / the active tiles
 constexpr uint32_t IND_ACT = 9;  // the rebuild of the active set after a design step
-constexpr uint32_t SL_SP_MODE = 200, SL_SP_END = 212;  // slots of shaders/solver/spmode.wgsl
+// the parts of the first state step that both grids' variants share (off in an update that skips the state step), and
+// what such an update runs instead
+constexpr uint32_t IND_STATE1 = 10, IND_SKIP = 11;
+constexpr uint32_t SL_ZERO = 700;  // a slot that nothing writes
+constexpr uint32_t SL_SP_MODE = 200, SL_SP_END = 214;  // slots of shaders/solver/spmode.wgsl
 constexpr uint32_t SL_TAKEOVER = 680;  // 4 slots: f.v, f.v - v.K v, |r|^2 of the interpolated displacement at a takeover
 constexpr size_t MV_WORD = 9, NPARTS_WORD = 19;  // words of the design uniform block that some kernels reuse
-constexpr uint32_t MAX_PARTS = 1024, MAX_IND_SLOTS = 128;
+constexpr uint32_t MAX_PARTS = 1024, MAX_IND_SLOTS = 256;
 constexpr int CHEB_DEG0 = 1, CHEB_DEGC = 2;  // smoothing sweeps on level 0 / on the coarse levels
 const double SIGMA = 1.4142135623730951 / 6;  // Modica-Mortola surface tension of the double well
 
@@ -1606,7 +1610,9 @@ struct Solver::Impl {
       st.push_back(wrapInd(opZero(c1.b, c1.f16B ? c1.nVecP : c1.nVec), IND_SPARSE));
       st.push_back(wrapList(opResidRestrict(0, zTmp, r, c1.b, true), IND_SPARSE, tCoarse));
       const VcOpts vo{true, int(rz), int(rr), true};
-      const wgpu::Buffer xc = vcycleFrom(st, 1, c1.b, z, vo);
+      Ops vc;
+      const wgpu::Buffer xc = vcycleFrom(vc, 1, c1.b, z, vo);
+      for (const Op& op : vc) st.push_back(wrapInd(op, IND_STATE1));
       {
         JacOpts j;
         j.xc = xc; j.doDotRZ = true; j.sRZ = int(rz); j.sRR = int(rr); j.noReduce = true;
@@ -1618,7 +1624,7 @@ struct Solver::Impl {
         st.push_back(zeroPart());
         st.push_back(wrapList(s2[0], IND_SPARSE, tNode));
         const uint32_t nparts = tNode.count();
-        st.push_back(op3D("redvc", 0, {}, {U(nparts), I(int(rz)), I(int(rr)), U(K() ? 1 : 0)}, {{1, PART_BIG}, {2, S}}, 1, 1, 1));
+        st.push_back(wrapInd(op3D("redvc", 0, {}, {U(nparts), I(int(rz)), I(int(rr)), U(K() ? 1 : 0)}, {{1, PART_BIG}, {2, S}}, 1, 1, 1), IND_STATE1));
         // dense: how much of r.z lies outside the active set
         st.push_back(wrapInd(op3D("redvoid", 0, {}, {U(nparts), U(0), U(0), U(0)}, {{1, PART_BIG}, {2, tNode.flags}, {3, S}}, 1, 1, 1), IND_DENSE));
       }
@@ -1630,7 +1636,7 @@ struct Solver::Impl {
         st.push_back(wrapInd(d[0], IND_DENSE));
         st.push_back(zeroPart());
         st.push_back(wrapList(s2[0], IND_SPARSE, tElem));
-        st.push_back(red[0]);
+        st.push_back(wrapInd(red[0], IND_STATE1));
       }
       {
         Ops d, s2, red;
@@ -1639,6 +1645,11 @@ struct Solver::Impl {
         opVUpdateAEStats(red, vIn, pOut, vOut, cg.sPR, pq, SL_STATS, rr, true, cg, false, 2);
         st.push_back(wrapInd(d[0], IND_DENSE));
         st.push_back(wrapList(s2[0], IND_SPARSE, tElemU));
+        // An update that skips the state step (see spmode): the displacement goes on unchanged (a step of length
+        // zero), which also gives the element energies and the statistics of the new stiffness.
+        Ops sk;
+        opVUpdateAEStats(sk, vIn, pOut, vOut, SL_ZERO, SL_ZERO, SL_STATS, rr, true, cg, true, 1);
+        st.push_back(wrapList(sk[0], IND_SKIP, tElemU));
         st.push_back(red[0]);
       }
     }
@@ -1723,7 +1734,8 @@ struct Solver::Impl {
       if (sp)
         pr.state[modeCtrlAt] = op3D("spmode", 0, {},
                                     {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max), U(double(std::max(1, o.sparsePeriod))), U(tNode.count()),
-                                     F(o.sparseMaxActive), F(o.sparseVoidTol), U(cg.sPrevOpen), F(o.sparseCalm), U(double(std::max(1, o.sparseRebuild))), U(0)},
+                                     F(o.sparseMaxActive), F(o.sparseVoidTol), U(cg.sPrevOpen), F(o.sparseCalm), U(double(std::max(1, o.sparseRebuild))),
+                                     U(double(std::max(1, o.stateEvery))), F(o.stateSkipTol), U(0), U(0), U(0)},
                                     {{1, S}, {2, indTable}, {3, indBuf}, {4, COUNTS}}, 1, 1, 1);
       pr.stats[designCtrlAt] = op3D("desctrl", 0, sp ? Flags{{"SPARSE", "1"}} : Flags{}, {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max), U(1), U(SL_MM), U(1), U(1)},
                                     sp ? Binds{{1, S}, {2, indTable}, {3, indBuf}, {4, COUNTS}} : Binds{{1, S}, {2, indTable}, {3, indBuf}}, 1, 1, 1);

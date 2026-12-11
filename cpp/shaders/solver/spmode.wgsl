@@ -7,7 +7,8 @@
 struct ModeU {
   nSlots: u32, gslot: u32, ffslot: u32, gmax: f32,
   period: u32, nodeTiles: u32, maxFrac: f32, voidTol: f32,
-  sPrevOpen: u32, calm: f32, rebuild: u32, p2: u32,
+  sPrevOpen: u32, calm: f32, rebuild: u32, stateEvery: u32,
+  skipTol: f32, p0: u32, p1: u32, p2: u32,
 };
 @group(0) @binding(0) var<uniform> P: ModeU;
 @group(0) @binding(1) var<storage, read_write> S: array<f32>;
@@ -46,7 +47,16 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     S[210u] = select(0.0, 1.0, sparse);
     if (sparse) { S[205u] += 1.0; } else { S[206u] += 1.0; }
     if (wasSparse != sparse) { S[P.sPrevOpen] = 1.0; }  // the search direction of the other mode is not carried over
+    // A sparse update whose state is far more accurate than the design step needs (its energy error below skipTol
+    // times the gate's tolerance) can leave the state step out: the design step then uses the displacement as it is.
+    // With stateEvery = N at most N - 1 updates in a row do so; the state step that follows measures the error again.
+    let skips = S[213u];
+    let veryCalm = S[P.gslot] <= P.skipTol * P.gmax * S[P.ffslot];
+    let skip = sparse && P.stateEvery > 1u && veryCalm && (u32(skips) + 1u < P.stateEvery);
+    S[212u] = select(0.0, 1.0, skip);
+    S[213u] = select(0.0, skips + 1.0, skip);
     var m = select(1u << 3u, 1u << 4u, sparse);
+    if (skip) { m = 1u << 11u; } else { m |= 1u << 10u; }
     if (!sparse && wantSync) { m |= 1u << 5u; }
     // The active set is rebuilt after this update's design step while the grid is still dense (to notice when the
     // void has formed), before a series of sparse updates, and after every `rebuild`-th sparse update of a series
@@ -61,7 +71,7 @@ fn main(@builtin(local_invocation_index) lid: u32) {
   for (var i = lid; i < P.nSlots; i += 64u) {
     let e = TBL[i];
     let grp = e.w & 255u;
-    if (grp >= 3u && grp <= 5u) {
+    if ((grp >= 3u && grp <= 5u) || grp == 10u || grp == 11u) {
       let en = ((mask >> grp) & 1u) != 0u;
       let slot = e.w >> 8u;
       var sz = e.xyz;

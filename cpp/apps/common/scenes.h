@@ -68,6 +68,9 @@ struct DemoOptions {
   // dense update every 16th, the active set rebuilt after every 4th sparse update, and sparse whenever the gate is open.
   int sparsePeriod = 16, sparseRebuild = 4;
   double sparseCalm = 1.0;
+  // While the state's energy error is below a twentieth of the gate's tolerance, only every third update on the
+  // full grid has a state step (SolverParams::stateEvery, stateSkipTol).
+  int stateEvery = 3;
   // The design moves while the relative energy error of the state is below this (SolverParams::gateEnergy). The
   // library's default is 1e-3; the demos take 1e-2: fewer updates in which the design waits for the state after a
   // step or a move of the load, and the designs it settles into are equivalent.
@@ -84,6 +87,7 @@ inline topopt::SolverParams solverParams(const Scene& sc, topopt::SolverParams p
   p.takeoverSharpen = demoOptions().takeoverSharpen; p.takeoverScale = demoOptions().takeoverScale;
   p.coarseVoidStrip = demoOptions().coarseVoidStrip;
   p.sparsePeriod = demoOptions().sparsePeriod; p.sparseRebuild = demoOptions().sparseRebuild; p.sparseCalm = demoOptions().sparseCalm;
+  p.stateEvery = demoOptions().stateEvery;
   p.gateEnergy = demoOptions().gateEnergy;
   return p;
 }

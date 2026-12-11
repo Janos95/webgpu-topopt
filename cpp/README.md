@@ -111,8 +111,13 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   beside the ribbon: at 256x128x128 the footbridge grows an arch beside its deck when the clearance box is pushed
   under it, which the 512 grid, with a strip of three of its own cells, does not.) `voidMovesOnFullGrid` keeps
   moves that change void regions only on the full grid instead.
+- `stateEvery = N`: in quiet phases one CG step per update keeps the state far more accurate than the gate asks
+  for (on the cantilever its energy error is a thousandth of the tolerance). A sparse update whose last measured
+  error is below `stateSkipTol` (0.05) times the gate's tolerance leaves the state step out and takes the design
+  step alone, with the element energies of the unchanged displacement in the new stiffness; at most N - 1 updates in
+  a row do so, then a state step measures the error again. The objective's course stays the same to four digits.
 - The demos run the opening as 200 updates at half the resolution, `coarseOnMove = 100`, both takeover options,
-  `coarseVoidStrip = 4`, and
+  `coarseVoidStrip = 4`, `stateEvery = 3`, and
   looser sparse settings than the library's defaults (`sparsePeriod = 16`, `sparseRebuild = 4`, `sparseCalm = 1`):
   since large moves of the design now happen on the coarse grid, the full grid only refines. `coarseStart2` is off
   in the demos: a quarter-resolution start reaches a given objective sooner and settles about 1% lower, but its
