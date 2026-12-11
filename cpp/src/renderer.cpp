@@ -163,7 +163,7 @@ struct Renderer::Impl {
   };
   std::map<wgpu::TextureFormat, StorageTarget> sp;  // encodeToStorage, by storage format
 
-  std::array<float, 128> f{};
+  std::array<float, 144> f{};
   bool haveOccKey = false, occDirty = false;
   double occSigma = 0, occPower = 0;
 
@@ -227,7 +227,7 @@ Renderer::Renderer(const wgpu::Device& device, Grid grid, const wgpu::Buffer& ph
     r.sampler = device.CreateSampler(&sd);
   }
   r.out = gpu::buffer(device, uint64_t(W) * H * 4, BU::Storage | BU::CopySrc, "topopt.render.out");
-  r.U = gpu::buffer(device, 512, BU::Uniform | BU::CopyDst, "topopt.render.view");
+  r.U = gpu::buffer(device, 576, BU::Uniform | BU::CopyDst, "topopt.render.view");
   // brick grid: one u32 per brick, low 8 bits = ceil(255 * max of the display volume over the brick + 1-cell halo)
   if (brick) r.bd = {ceilDiv(nx, brick), ceilDiv(ny, brick), ceilDiv(nz, brick)};
   r.BR = gpu::buffer(device, uint64_t(r.bd[0]) * r.bd[1] * r.bd[2] * 4, BU::Storage | BU::CopyDst, "topopt.render.bricks");
@@ -330,7 +330,7 @@ const RendererOptions& Renderer::options() const { return d_->o; }
 const wgpu::Buffer& Renderer::output() const { return d_->out; }
 std::span<const float> Renderer::viewUniforms() const { return d_->f; }
 
-void Renderer::setView(const Camera& cam, const Load& load, std::span<const Support> supports) {
+void Renderer::setView(const Camera& cam, const Load& load, std::span<const Support> supports, const ViewExtras& extras) {
   Impl& r = *d_;
   const double Lx = r.g.lx(), Lz = r.g.lz(), W = r.o.width, H = r.o.height;
   const V3 tgt = cam.target ? *cam.target : V3{Lx / 2, 0.45, Lz / 2};
@@ -351,57 +351,65 @@ void Renderer::setView(const Camera& cam, const Load& load, std::span<const Supp
   set4(8, rt[0], rt[1], rt[2], t * W / H);
   set4(12, up[0], up[1], up[2], t);
   set4(16, light[0], light[1], light[2], 1.0 / r.g.ny);
-  const double hx = load.w * Lx / 2, hz = load.wz >= 0 ? load.wz * Lz / 2 : hx;
-  set4(20, load.cx * Lx, load.cy, load.cz * Lz, hx);
+  const bool showArrows = extras.loadArrows;
+  const double hx = showArrows ? load.w * Lx / 2 : 0, hz = showArrows ? (load.wz >= 0 ? load.wz * Lz / 2 : hx) : 0;
+  if (showArrows) set4(20, load.cx * Lx, load.cy, load.cz * Lz, hx);
   set4(24, W, H, sigma, power);
-  const size_t ns = std::min<size_t>(supports.size(), 4);
+  const size_t ns = std::min<size_t>(supports.size(), 6);
   auto arrows = [](double hh) { return std::max(3.0, std::min(5.0, std::floor(2 * hh / 0.3 + 0.5) + 1)); };  // per axis
   set4(28, hz, arrows(hz), double(ns), arrows(hx));
   const double pad = 0.006;
   for (size_t k = 0; k < ns; k++) {
     const auto& q = supports[k].rect;
     set4(32 + 4 * int(k), q[0] * Lx - pad, q[1] - pad, q[2] * Lz - pad, 0);
-    set4(48 + 4 * int(k), q[3] * Lx + pad, q[4] + pad, q[5] * Lz + pad, 0);
+    set4(56 + 4 * int(k), q[3] * Lx + pad, q[4] + pad, q[5] * Lz + pad, 0);
   }
   // Empty-brick thresholds on the brick value m = ceil(255 * max). Half a level of margin covers filter rounding.
   //  primary: the marcher ignores a sample when sigma(phi) * dt <= 1e-4 (dt = 0.3 cells), i.e. phi <= (1e-4 / (0.3 A))^(1/p)
   //  shadow: 400 steps of 1.5 cells through phi <= phiS add at most 0.002 of optical depth
   auto thr = [](double x) { return std::floor(255 * x - 0.5); };
-  set4(64, thr(std::pow(1e-4 / (0.3 * sigma), 1 / power)), thr(std::pow(0.002 / (600 * sigma), 1 / power)),
+  set4(80, thr(std::pow(1e-4 / (0.3 * sigma), 1 / power)), thr(std::pow(0.002 / (600 * sigma), 1 / power)),
        r.o.brick ? double(r.o.brick) : 1e9, 0);
-  // bounding box of the load arrows (cone radius 0.022, height 0.2 above the load point)
-  const double ax = std::max(hx, 0.02) + 0.024, az = std::max(hz, 0.02) + 0.024;
-  set4(68, load.cx * Lx - ax, load.cy - 0.002, load.cz * Lz - az, 0);
-  set4(72, load.cx * Lx + ax, load.cy + 0.202, load.cz * Lz + az, 0);
-  set4(76, r.bd[0], r.bd[1], r.bd[2], 0);
+  // bounding box of the load arrows (cone radius 0.022, height 0.2 above the load point); w = 1: arrows are shown
+  if (showArrows) {
+    const double ax = std::max(hx, 0.02) + 0.024, az = std::max(hz, 0.02) + 0.024;
+    set4(84, load.cx * Lx - ax, load.cy - 0.002, load.cz * Lz - az, 1);
+    set4(88, load.cx * Lx + ax, load.cy + 0.202, load.cz * Lz + az, 0);
+  }
+  set4(92, r.bd[0], r.bd[1], r.bd[2], 0);
   if (r.studio) {
     const StudioOptions& F = r.o.studio;
     const Material& m = F.material;
     const V3 L3 = normalized(F.light);
     set4(16, L3[0], L3[1], L3[2], 1.0 / r.g.ny);
     // the primary ray ignores a sample when its optical depth over one step is <= 1e-4
-    f[64] = float(thr(std::pow(1e-4 / (F.step * sigma), 1 / power)));
+    f[80] = float(thr(std::pow(1e-4 / (F.step * sigma), 1 / power)));
     const V3 key{F.keyColor[0] * F.key, F.keyColor[1] * F.key, F.keyColor[2] * F.key};
     const V3 &sky = F.sky, &hor = F.horizon, &floor = F.floor;
-    set4(80, key[0], key[1], key[2], F.softness);
-    set4(84, sky[0], sky[1], sky[2], F.aoRange);
-    set4(88, hor[0], hor[1], hor[2], F.groundY);
-    set4(92, floor[0], floor[1], floor[2], F.pool);
-    set4(96, m.albedo[0], m.albedo[1], m.albedo[2], m.rough);
-    set4(100, m.f0[0], m.f0[1], m.f0[2], m.metal);
-    set4(104, cam.exposure.value_or(F.exposure), F.vignette, F.contrast, F.saturation);
-    set4(108, F.far, F.bias, F.groundAoRange, F.rim);
-    set4(116, F.normalLod, 0, 0, 0);
+    set4(96, key[0], key[1], key[2], F.softness);
+    set4(100, sky[0], sky[1], sky[2], F.aoRange);
+    set4(104, hor[0], hor[1], hor[2], F.groundY);
+    set4(108, floor[0], floor[1], floor[2], F.pool);
+    set4(112, m.albedo[0], m.albedo[1], m.albedo[2], m.rough);
+    set4(116, m.f0[0], m.f0[1], m.f0[2], m.metal);
+    set4(120, cam.exposure.value_or(F.exposure), F.vignette, F.contrast, F.saturation);
+    set4(124, F.far, F.bias, F.groundAoRange, F.rim);
+    set4(132, F.normalLod, 0, 0, 0);
     // radiance of the unshadowed floor: albedo * (key * cos + sky light from above)
     V3 c0;
     for (int i = 0; i < 3; i++) c0[i] = floor[i] * (key[i] * L3[1] + 0.5 * (sky[i] + hor[i]));
-    set4(112, c0[0], c0[1], c0[2], F.bounce);
+    set4(128, c0[0], c0[1], c0[2], F.bounce);
     if (r.occ && (!r.haveOccKey || r.occSigma != sigma || r.occPower != power)) {
       // the pyramid stores exp(-sigma phi^power) products
       r.haveOccKey = true; r.occSigma = sigma; r.occPower = power; r.occDirty = true;
       const float ou[4] = {float(sigma), float(power), 0, 0};
       r.device.GetQueue().WriteBuffer(r.OU, 0, ou, sizeof ou);
     }
+  }
+  if (extras.clearBox) {
+    const auto& cb = *extras.clearBox;
+    set4(136, cb.lo[0], cb.lo[1], cb.lo[2], 1);
+    set4(140, cb.hi[0], cb.hi[1], cb.hi[2], cb.highlight ? 1 : 0);
   }
   r.device.GetQueue().WriteBuffer(r.U, 0, f.data(), f.size() * sizeof(float));
 }

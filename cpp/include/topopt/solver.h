@@ -47,6 +47,31 @@ struct SolverParams {
   double gateEnergy = 1e-3;  // the design moves only while the relative energy error of the state is below this
   double scaleMax = 1;
   double sdsTau = 0.15;      // step scale of the smoothed-gradient direction
+  // Storage of the state solver's work vectors (search direction, preconditioned residual, coarse multigrid
+  // vectors): true = scaled f16 pairs (half the memory traffic; what the standard scenes use), false = f32. Thin
+  // prescribed plates under a distributed load (the footbridge) need f32: with f16 the Krylov iteration stalls.
+  // Fixed at construction.
+  bool f16Krylov = true;
+};
+
+// A prescribed region of the design, in domain units (height 1). Solid regions are held at phi = 1, void regions at
+// phi = 0; later primitives in the list win over earlier ones, ribbons take the role of the nearest segment.
+struct Primitive {
+  enum class Kind : uint32_t { Box = 1, Ribbon = 2, Capsule = 3, Sphere = 4 };
+  enum class Role : uint32_t { Free = 0, Solid = 1, Void = 2 };
+  Kind kind = Kind::Box;
+  Role role = Role::Solid;
+  std::array<double, 3> a{}, b{};  // box: min and max corner; ribbon and capsule: the two ends; sphere: centre a
+  double r = 0;                    // ribbon: half width; capsule, sphere: radius
+  double t = 0;                    // ribbon: thickness, downwards from its top surface
+  uint32_t flags = 0;              // kLoaded: the ribbon's top surface carries the distributed load
+  double headroom = 0;             // ribbon: height of the space above it that is kept void ...
+  double headroomWidthFrac = 0;    // ... and its width relative to the ribbon's
+  static constexpr uint32_t kLoaded = 1;
+};
+struct RegionOptions {
+  bool ribbonLoad = true;  // the load is a total downward force spread over the top nodes of the loaded ribbons
+  double totalF = 1;       // (replaces the patch load of setLoad); false: regions only, the patch load stays
 };
 
 // Objective and state diagnostics, from the solver's scalar slots (one update old at most).
@@ -70,8 +95,8 @@ class Solver {
   Grid grid() const;
   const SolverParams& params() const;
 
-  // Changes parameters between updates (everything except nu, which is fixed at construction). Takes effect with
-  // the next encodeStep; the design is kept.
+  // Changes parameters between updates (everything except nu, e0 and f16Krylov, which are fixed at construction).
+  // Takes effect with the next encodeStep; the design is kept.
   void setParams(const SolverParams& params);
 
   // Supports. Call before init(); changing them later needs a new init().
@@ -79,7 +104,16 @@ class Solver {
 
   // Load patch. May be called between updates at any time (e.g. while dragging): the next update continues from
   // the current design. With a load pad, the pad moves along and the design under its old position is restored.
+  // Ends a ribbon load set by setPrimitives.
   void setLoad(const Load& load);
+
+  // Prescribed regions (at most kMaxPrimitives) and, with options.ribbonLoad, the distributed load on the loaded
+  // ribbons. May be called between updates at any time (dragging): the regions are re-evaluated on the GPU at the
+  // start of the next update, and the design that a region covered before is restored where it moved away.
+  // Needs nx to be a multiple of 16. clearRegions() goes back to no regions (and to the patch load of setLoad).
+  static constexpr size_t kMaxPrimitives = 64;
+  void setPrimitives(std::span<const Primitive> primitives, const RegionOptions& options = {});
+  void clearRegions();
 
   // Starts (or restarts) the optimization from the uniform design phi0: resets the state, solves it tightly once
   // for the reference compliance. Asynchronous: call update() regularly until ready() returns true.
@@ -91,6 +125,9 @@ class Solver {
   // between two encodeStep calls on the same encoder: their uniform writes take effect immediately.
   void encodeStep(const wgpu::CommandEncoder& encoder, const PassTimestamps& ts = nullptr);
   uint64_t iteration() const;  // updates encoded since init
+  // Records what a moved load pad or changed regions need (one pass named "ctrl") if anything is pending. encodeStep
+  // does this by itself; call it separately only to time it apart from the update.
+  void encodeControls(const wgpu::CommandEncoder& encoder, const PassTimestamps& ts = nullptr);
 
   // Asks for fresh statistics (asynchronous, one request in flight at most). stats() returns the latest ones that
   // arrived; statsSerial() increases with every arrival.

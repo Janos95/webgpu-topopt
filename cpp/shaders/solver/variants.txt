@@ -1,0 +1,81 @@
+# Kernel variants (family and flags) that were verified against the reference implementation.
+# A new combination needs its template checked by hand and a line here.
+bjac DOT=0 F16_B=0 F16_X=0 F16_XC=0 F16_Y=0 PROLONG=0
+bjac DOT=0 F16_B=0 F16_X=0 F16_XC=0 F16_Y=0 PROLONG=1
+bjac DOT=0 F16_B=1 F16_X=1 F16_XC=0 F16_Y=1 PROLONG=0
+bjac DOT=0 F16_B=1 F16_X=1 F16_XC=0 F16_Y=1 PROLONG=1
+bjac DOT=0 F16_B=1 F16_X=1 F16_XC=1 F16_Y=1 PROLONG=1
+bjac DOT=1 F16_B=0 F16_X=0 F16_XC=0 F16_Y=0 PROLONG=1
+bjac DOT=1 F16_B=0 F16_X=1 F16_XC=1 F16_Y=1 PROLONG=1
+blur AXIS=0 MASK=0 SCALE=0
+blur AXIS=1 MASK=0 SCALE=0
+blur AXIS=2 MASK=0 SCALE=0
+blur AXIS=2 MASK=0 SCALE=1
+blur AXIS=2 MASK=1 SCALE=0
+blur AXIS=2 MASK=2 SCALE=0
+cfactor
+cgedot F16_P=0 F16_Z=0
+cgedot F16_P=1 F16_Z=1
+cgxpby F16_P=0 F16_Z=0
+cgxpby F16_P=1 F16_Z=1
+commitsc
+csolve
+desctrl
+dobj
+edot F16_Z=0
+edot F16_Z=1
+finload
+gradbx MASK=0
+gradbx MASK=1
+gradbx MASK=2
+interpE16
+jac0 F16_B=0 F16_Y=0
+jac0 F16_B=0 F16_Y=1
+jac0 F16_B=1 F16_Y=1
+loadmap
+matres F16_X=0 F16_Z=0 JAC0=0 LOAD=B MODE=matvec
+matres F16_X=0 F16_Z=0 JAC0=0 LOAD=L MODE=resid
+matres F16_X=0 F16_Z=0 JAC0=0 LOAD=RL MODE=resid
+matres F16_X=0 F16_Z=0 JAC0=1 LOAD=L MODE=resid
+matres F16_X=0 F16_Z=0 JAC0=1 LOAD=RL MODE=resid
+matres F16_X=0 F16_Z=1 JAC0=1 LOAD=L MODE=resid
+matres F16_X=0 F16_Z=1 JAC0=1 LOAD=RL MODE=resid
+matres F16_X=1 F16_Z=0 JAC0=0 LOAD=B MODE=matvec
+mmevald
+mmselfin
+naxpby F16_Y=0 MODE=axpy
+naxpby F16_Y=1 MODE=xpby
+ncopy
+ndot
+padmove MODE=restore
+padmove MODE=save
+poolE F16_C=0
+poolE F16_C=1
+red
+redcge
+redfin
+redfinal
+redstats
+redvc
+regupd
+resrest F16_B=0 F16_BC=0 F16_X=0
+resrest F16_B=0 F16_BC=1 F16_X=1
+resrest F16_B=1 F16_BC=0 F16_X=1
+resrest F16_B=1 F16_BC=1 F16_X=1
+soaaxpy F16_X=0
+soaaxpy F16_X=1
+soastats RIBBON=0
+soastats RIBBON=1
+sri MASK=0
+sri MASK=1
+sri MASK=2
+stctrl
+vec KIND=axpy
+vec KIND=copy
+vec KIND=xpby
+vupdae F16_Z=0 RIBBON=0 UPDATE=0
+vupdae F16_Z=0 RIBBON=0 UPDATE=1
+vupdae F16_Z=0 RIBBON=1 UPDATE=0
+vupdae F16_Z=0 RIBBON=1 UPDATE=1
+vupdae F16_Z=1 RIBBON=0 UPDATE=1
+vupdae F16_Z=1 RIBBON=1 UPDATE=1

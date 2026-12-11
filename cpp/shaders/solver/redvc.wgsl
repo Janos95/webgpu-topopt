@@ -1,23 +1,13 @@
-// Solver kernel 'redvc'. The $-braced names are parameters that cpp/src/solver.cpp fills in.
+// Solver kernel family 'redvc'.
+// The $-braced names are numeric parameters; cpp/src/solver.cpp sets both.
 struct U { nparts: u32, sRZ: i32, sRR: i32, updateScales: u32 };
 @group(0) @binding(0) var<uniform> P: U;
 @group(0) @binding(1) var<storage, read> PART: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> S: array<f32>;
-
-fn pack2f16(a: f32, b: f32, sc: f32) -> u32 {
-  return pack2x16float(clamp(vec2f(a, b) * sc, vec2f(-65504.0), vec2f(65504.0)));
-}
-fn pack2f16v(v: vec2f, sc: f32) -> u32 {
-  return pack2x16float(clamp(v * sc, vec2f(-65504.0), vec2f(65504.0)));
-}
-fn pow2ScaleFromMax(tgt: f32, maxVal: f32, prevSc: f32) -> f32 {
-  if (maxVal <= 1e-30) { return prevSc; }
-  let raw = clamp(tgt / maxVal, 1e-16, 1e16);
-  return bitcast<f32>(bitcast<u32>(raw) & 0x7f800000u);
-}
-
+#include "solver/inc/f16.wgsl"
 var<workgroup> shSum: array<vec2f, 256>;
 var<workgroup> shMax: array<vec2f, 256>;
+
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_index) lid: u32) {
   var aSum = vec2f(0.0);

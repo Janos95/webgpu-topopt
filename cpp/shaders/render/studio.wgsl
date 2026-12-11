@@ -18,9 +18,9 @@
 const PI: f32 = 3.14159265;
 const DT: f32 = ${STEP}; // ray step in cells
 struct Uni { eye: vec4f, fw: vec4f, rt: vec4f, up: vec4f, light: vec4f, load: vec4f, img: vec4f, load2: vec4f,
-  slo: array<vec4f, 4>, shi: array<vec4f, 4>,
+  slo: array<vec4f, 6>, shi: array<vec4f, 6>,
   skip: vec4f, // x: primary empty threshold on the brick value, z: brick edge in cells
-  alo: vec4f, ahi: vec4f, // bounding box of the load arrows
+  alo: vec4f, ahi: vec4f, // bounding box of the load arrows; alo.w > 0.5: arrows are shown
   bd: vec4f,   // brick grid size
   key: vec4f,  // rgb: key light (irradiance / pi), w: tan of its angular radius
   sky: vec4f,  // rgb: zenith radiance, w: range of the ambient occlusion
@@ -31,7 +31,9 @@ struct Uni { eye: vec4f, fw: vec4f, rt: vec4f, up: vec4f, light: vec4f, load: ve
   post: vec4f, // exposure, vignette, contrast, saturation
   misc: vec4f, // x: brightness of the far floor, y: start offset of the cones (cells), z: range of the floor occlusion, w: rim light
   c0: vec4f,   // rgb: radiance of the unshadowed floor, w: fraction of it that lights the part from below
-  nrm: vec4f }; // x: level of NT for the smooth normals
+  nrm: vec4f,  // x: level of NT for the smooth normals
+  cblo: vec4f, // xyz: clearance box min, w: enabled
+  cbhi: vec4f }; // xyz: clearance box max, w: highlight
 @group(0) @binding(0) var<uniform> U: Uni;
 @group(0) @binding(1) var T: texture_3d<f32>;
 @group(0) @binding(2) var SM: sampler;
@@ -66,6 +68,24 @@ fn boxHit(o: vec3f, d: vec3f, lo: vec3f, hi: vec3f) -> vec2f {
   let a = (lo - o) * inv; let b = (hi - o) * inv;
   let tmin = min(a, b); let tmax = max(a, b);
   return vec2f(max(max(tmin.x, tmin.y), max(tmin.z, 0.0)), min(min(tmax.x, tmax.y), tmax.z));
+}
+// Clearance box (a prescribed void region): faint fill and a wireframe along its edges, a pixel-footprint wide.
+// back: the far faces, drawn behind everything (edges only).
+fn shadeClearBox(p: vec3f, t: f32, pixA: f32, back: bool) -> vec4f {
+  let df = min(abs(p - U.cblo.xyz), abs(U.cbhi.xyz - p));
+  let edgeDist = min(max(df.x, df.y), min(max(df.y, df.z), max(df.z, df.x)));
+  let hl = U.cbhi.w;
+  let ew = max(0.0045, t * pixA * mix(1.8, 2.5, hl));
+  let edge = 1.0 - smoothstep(0.45 * ew, 1.45 * ew, edgeDist);
+  let wireCol = mix(vec3f(0.92, 0.34, 0.06), vec3f(1.25, 0.55, 0.12), hl);
+  let fillCol = vec3f(0.95, 0.52, 0.22);
+  if (back) {
+    return vec4f(wireCol, edge * mix(0.38, 0.58, hl));
+  }
+  let fillA = mix(0.07, 0.14, hl);
+  let a = clamp(fillA + edge * (mix(0.86, 0.96, hl) - fillA), 0.0, 1.0);
+  let col = mix(fillCol, wireCol, edge);
+  return vec4f(col, a);
 }
 fn brickAt(c: vec3i, bd: vec3i) -> f32 { return f32(BR[u32((c.z * bd.y + c.y) * bd.x + c.x)] & 255u); }
 #include "render/sdf.wgsl"
@@ -226,7 +246,7 @@ fn render(pix: vec2u) -> vec3f {
   // (a ray that passes within a pixel of an arrow covers it partly: antialiased edges)
   var tA = 1e9; var aA = 0.0;
   let ab = boxHit(o, d, U.alo.xyz, U.ahi.xyz);
-  if (ab.y >= ab.x) { var t = max(ab.x - 0.01, 0.0); var best = 1e9; var tb = 0.0;
+  if (U.alo.w > 0.5 && ab.y >= ab.x) { var t = max(ab.x - 0.01, 0.0); var best = 1e9; var tb = 0.0;
     for (var k = 0; k < 160; k++) {
       let dd = sdArrows(o + t * d);
       if (dd < 0.0005) { tA = t; aA = 1.0; break; }
@@ -240,6 +260,12 @@ fn render(pix: vec2u) -> vec3f {
     let sh = boxHit(o, d, U.slo[k].xyz, U.shi[k].xyz);
     if (sh.y > sh.x && sh.x < tW) { tW = sh.x; }
   }
+  // clearance box (prescribed void envelope)
+  var tC0 = 1e9; var tC1 = 1e9;
+  if (U.cblo.w > 0.5) {
+    let ch = boxHit(o, d, U.cblo.xyz, U.cbhi.xyz);
+    if (ch.y > ch.x) { tC0 = ch.x; tC1 = ch.y; }
+  }
   let bh = boxHit(o, d, vec3f(0.0), ext);
   let h = U.light.w;
   let dt = DT * h;
@@ -247,7 +273,7 @@ fn render(pix: vec2u) -> vec3f {
   // light collected along the ray, split by what scales it later: sky (occlusion), key (shadow), reflections, unlit
   var cAmb = vec3f(0.0); var cDir = vec3f(0.0); var cEnv = vec3f(0.0); var cFlat = vec3f(0.0);
   var gAcc = vec3f(0.0); var tAcc = 0.0; var wAcc = 0.0; // opacity-weighted gradient and depth
-  var wallDone = false; var arrowDone = false;
+  var wallDone = false; var arrowDone = false; var c0Done = false; var c1Done = false;
 #if JITTER
   let t0 = bh.x + fract(52.9829189 * fract(dot(vec2f(pix), vec2f(0.06711056, 0.00583715)))) * dt;
 #else

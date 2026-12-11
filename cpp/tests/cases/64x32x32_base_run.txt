@@ -1,0 +1,24 @@
+grid 64 32 32
+param gamma 0.35
+param loadPad 0
+param f16Krylov 1
+support 0 0 0 0 1 1
+load 0.92 0.5 0.5 0.06 -1 1
+init
+hash u0000
+steps 1
+hash u0001
+steps 1
+hash u0002
+steps 8
+hash u0010
+steps 40
+hash u0050
+steps 50
+hash u0100
+steps 100
+hash u0200
+steps 100
+hash u0300
+render 640 360 studio
+render 320 180 classic

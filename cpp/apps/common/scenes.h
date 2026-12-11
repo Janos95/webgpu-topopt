@@ -1,6 +1,7 @@
 // The demo scenes (as on the web page), shared by the frontends. Normalized coordinates, y up.
 #pragma once
 
+#include "common/footbridge.h"
 #include "topopt/topopt.h"
 
 #include <string>
@@ -10,11 +11,13 @@ namespace app {
 
 struct Scene {
   std::string key, name;
+  bool footbridge = false;  // the deck is a spline ribbon with a distributed load (see common/footbridge.h)
   std::vector<topopt::Support> supports;
-  topopt::Load load;
-  double gamma;        // perimeter weight tuned for the scene
-  int loadPad;         // cells of solid pad under the load (0: none)
-  double camEl, camDist;
+  topopt::Load load;        // patch load (not used by the footbridge)
+  double gamma = 0.35;      // perimeter weight tuned for the scene
+  double volPenalty = 36;
+  int loadPad = 0;          // cells of solid pad under the patch load (0: none)
+  topopt::Camera cam;       // start view
 };
 
 inline std::vector<topopt::Support> corners4(std::array<double, 6> (*f)(bool, bool)) {
@@ -23,15 +26,23 @@ inline std::vector<topopt::Support> corners4(std::array<double, 6> (*f)(bool, bo
   return v;
 }
 
-inline const std::vector<Scene>& scenes() {
-  static const std::vector<Scene> all = {
-      {"base", "Cantilever", {{{0, 0, 0, 0, 1, 1}}}, {0.92, 0.5, 0.5, 0.06, -1, 1}, 0.35, 0, 0.36, 3.1},
-      {"corners", "Four corner supports",
+// Scenes for a domain of Lx x 1 x Lz (2 x 1 x 1 for the 2n x n x n grids).
+inline const std::vector<Scene>& scenes(double Lx = 2, double Lz = 1) {
+  static std::vector<Scene> all;
+  static double forLx = 0, forLz = 0;
+  if (!all.empty() && forLx == Lx && forLz == Lz) return all;
+  forLx = Lx; forLz = Lz;
+  auto cam = [](double el, double dist) { topopt::Camera c; c.az = 0.75; c.el = el; c.dist = dist; c.fov = 32; return c; };
+  const FootbridgeConfig fb = defaultFootbridgeConfig(Lx, Lz);
+  all = {
+      {"base", "Cantilever", false, {{{0, 0, 0, 0, 1, 1}}}, {0.92, 0.5, 0.5, 0.06, -1, 1}, 0.35, 36, 0, cam(0.36, 3.1)},
+      {"corners", "Four corner supports", false,
        corners4([](bool a, bool b) { return std::array<double, 6>{0, a ? 0.82 : 0, b ? 0.82 : 0, 0, a ? 1 : 0.18, b ? 1 : 0.18}; }),
-       {0.92, 0.5, 0.5, 0.06, -1, 1}, 0.18, 0, 0.36, 3.1},
-      {"deck", "Bridge deck",
+       {0.92, 0.5, 0.5, 0.06, -1, 1}, 0.18, 36, 0, cam(0.36, 3.1)},
+      {"deck", "Bridge deck", false,
        corners4([](bool a, bool b) { return std::array<double, 6>{a ? 0.95 : 0, 0, b ? 0.9 : 0, a ? 1 : 0.05, 0, b ? 1 : 0.1}; }),
-       {0.5, 1, 0.5, 0.96, 0.96, 1}, 0.14, 2, 0.30, 3.8},
+       {0.5, 1, 0.5, 0.96, 0.96, 1}, 0.14, 36, 2, cam(0.30, 3.8)},
+      {"footbridge", "Footbridge", true, fb.supports, {}, fb.gamma, fb.volPenalty, 0, fb.cam},
   };
   return all;
 }
@@ -40,5 +51,41 @@ inline const Scene* findScene(const std::string& key) {
   for (const Scene& s : scenes()) if (s.key == key) return &s;
   return nullptr;
 }
+
+// Solver parameters of a scene. The footbridge needs f32 work vectors in the state solver, so it cannot share a
+// solver with the other scenes (f16Krylov is fixed at construction).
+inline topopt::SolverParams solverParams(const Scene& sc, topopt::SolverParams p = {}) {
+  p.gamma = sc.gamma; p.volPenalty = sc.volPenalty; p.loadPad = sc.loadPad; p.f16Krylov = !sc.footbridge;
+  return p;
+}
+
+// The footbridge while it is being edited: control points and clearance box, with the derived geometry.
+struct FootbridgeState {
+  FootbridgeConfig cfg;
+  std::vector<Vec3> samples;  // deck centerline
+  LoadGlyph glyph;
+  std::vector<topopt::Primitive> prims;
+  void rebuild(uint32_t ny) {
+    FootbridgePrimitives b = buildFootbridgePrimitives(cfg, ny);
+    prims = std::move(b.prims);
+    samples = std::move(b.samples);
+    glyph = sampleDistributedLoad(cfg.points, cfg.loadGlyph);
+  }
+  // the handles' limits (as on the page)
+  void movePoint(size_t i, const Vec3& p, double Lx, double Lz) {
+    cfg.points[i] = {std::min(Lx - 0.16, std::max(0.16, p[0])), std::min(0.98, std::max(0.24, p[1])), std::min(Lz - 0.16, std::max(0.16, p[2]))};
+  }
+  void moveBox(const Vec3& p, double Lx, double Lz) {
+    cfg.clearBox.cx = std::min(Lx - 0.25, std::max(0.25, p[0]));
+    cfg.clearBox.cy = std::min(0.75, std::max(cfg.clearBox.sy / 2, p[1]));
+    cfg.clearBox.cz = std::min(Lz + 0.75, std::max(-0.55, p[2]));
+  }
+  topopt::ViewExtras viewExtras(bool highlight) const {
+    topopt::ViewExtras e;
+    e.loadArrows = false;
+    if (cfg.clearBox.enabled) e.clearBox = topopt::ViewExtras::Box{cfg.clearBox.lo(), cfg.clearBox.hi(), highlight};
+    return e;
+  }
+};
 
 }  // namespace app

@@ -1,4 +1,5 @@
-// Solver kernel 'mmselfin'. The $-braced names are parameters that cpp/src/solver.cpp fills in.
+// Solver kernel family 'mmselfin'.
+// The $-braced names are numeric parameters; cpp/src/solver.cpp sets both.
 struct U { nex: u32, ney: u32, nez: u32, n: u32,
            emin: f32, e0: f32, nun: f32, gamn: f32,
            eps: f32, mv: f32, sbase: u32, s0: f32,
@@ -7,7 +8,6 @@ struct U { nex: u32, ney: u32, nez: u32, n: u32,
 @group(0) @binding(0) var<uniform> P: U;
 @group(0) @binding(1) var<storage, read> PART: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> S: array<f32>;
-
 var<workgroup> sh: array<vec4f, 256>;
 
 @compute @workgroup_size(256)

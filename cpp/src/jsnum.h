@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <string>
 
 namespace topopt::jsnum {
@@ -50,6 +51,22 @@ inline double pow2Floor(double x) {
   int ex = 0;
   std::frexp(x, &ex);  // x = m * 2^ex, 0.5 <= m < 1
   return std::ldexp(1.0, ex - 1);
+}
+
+// Math.hypot as V8 computes it: scaled by the largest magnitude, Kahan summation of the squares
+inline double hypot(std::initializer_list<double> values) {
+  double m = 0;
+  for (double v : values) m = std::fmax(m, std::fabs(v));
+  if (m == 0) return 0;
+  double sum = 0, comp = 0;
+  for (double v : values) {
+    const double n = std::fabs(v) / m;
+    const double summand = n * n - comp;
+    const double prelim = sum + summand;
+    comp = (prelim - sum) - summand;
+    sum = prelim;
+  }
+  return std::sqrt(sum) * m;
 }
 
 // Math.round: nearest integer, ties towards +infinity

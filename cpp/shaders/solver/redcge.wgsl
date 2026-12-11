@@ -1,9 +1,11 @@
-// Solver kernel 'redcge'. The $-braced names are parameters that cpp/src/solver.cpp fills in.
+// Solver kernel family 'redcge'.
+// The $-braced names are numeric parameters; cpp/src/solver.cpp sets both.
 struct U { nparts: u32, sPQ: u32, sPR: u32, sCurRZ: u32, sPrevRZ: u32, sPrevOpen: u32, p0: u32, p1: u32 };
 @group(0) @binding(0) var<uniform> P: U;
 @group(0) @binding(1) var<storage, read> PART: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> S: array<f32>;
 var<workgroup> sh: array<vec2f, 256>;
+
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_index) lid: u32) {
   var acc = vec2f(0.0);

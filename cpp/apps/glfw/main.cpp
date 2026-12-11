@@ -1,9 +1,11 @@
 // Windowed frontend (GLFW): the same interactive demo as the web page, natively.
 //   drag: orbit   wheel: zoom   gizmo at the load: drag an axis arrow or the center handle to move the load
-//   1 2 3: scene   G: next grid size   Space: pause   R: restart   L: studio / classic look   Esc: quit
+//   1 2 3 4: scene (4: footbridge, with spline and clearance-box handles)   G: next grid size   Space: pause   R: restart   L: studio / classic look   Esc: quit
 //
-//   topopt_window [--scene base|corners|deck] [--n N] [--size WxH] [--fullscreen] [--k K] [--budget MS] [--maxpix P]
+//   topopt_window [--scene base|corners|deck|footbridge] [--n N] [--size WxH] [--fullscreen] [--k K] [--budget MS] [--maxpix P]
 //                 [--report SECONDS]     run for SECONDS after the solver is ready, print the frame pacing, exit
+//                 [--selftest]           scripted drags (load gizmo; on the footbridge a control point and the clearance
+//                                        box) through the handlers that the mouse callbacks call, then exit 0 / 1
 //                 [--platform x11|wayland]   window system (default: GLFW's choice)
 //                 [--present fifo|mailbox|immediate]   fifo (default) waits for the display's refresh
 //
@@ -24,6 +26,7 @@
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -55,6 +58,7 @@ struct Args {
   uint32_t n = 128, width = 1280, height = 720;
   bool fullscreen = false;
   double k = -1, budget = 14, maxpix = 1.0e6, report = 0;
+  bool selftest = false;
 };
 
 Args parse(int argc, char** argv) {
@@ -70,9 +74,10 @@ Args parse(int argc, char** argv) {
     else if (k == "--budget") a.budget = std::atof(next());
     else if (k == "--maxpix") a.maxpix = std::atof(next());
     else if (k == "--report") a.report = std::atof(next());
+    else if (k == "--selftest") a.selftest = true;
     else if (k == "--platform") a.platform = next();
     else if (k == "--present") a.present = next();
-    else { std::fprintf(stderr, "usage: topopt_window [--scene base|corners|deck] [--n N] [--size WxH] [--fullscreen] [--k K] [--budget MS] [--maxpix P] [--report SECONDS] [--platform x11|wayland] [--present fifo|mailbox|immediate]\n"); std::exit(2); }
+    else { std::fprintf(stderr, "usage: topopt_window [--scene base|corners|deck|footbridge] [--n N] [--size WxH] [--fullscreen] [--k K] [--budget MS] [--maxpix P] [--report SECONDS] [--selftest] [--platform x11|wayland] [--present fifo|mailbox|immediate]\n"); std::exit(2); }
   }
   return a;
 }
@@ -190,22 +195,49 @@ struct App {
   uint64_t reportUpdates0 = 0;
 
   // interaction
-  struct Drag { int kind = 0; V3 p0{}; double m0x = 0, m0y = 0, vx = 0, vy = 0; V3 d{}; double lastX = 0, lastY = 0; } drag;  // kind 0 none, 1 orbit, 2 axis, 3 free
-  int hover = -1;  // -1 none, 0..2 axis, 3 center
+  // kind 0 none, 1 orbit, 2 axis, 3 free, 4 footbridge control point `index`, 5 clearance box
+  struct Drag { int kind = 0; V3 p0{}; double m0x = 0, m0y = 0, vx = 0, vy = 0; V3 d{}; double lastX = 0, lastY = 0; int index = -1; } drag;
+  int hover = -1;  // -1 none, 0..2 axis, 3 center; footbridge: 10 + control point index, 100 = clearance box
+  // footbridge scene: its own solver (f32 work vectors), spline control points and the clearance box
+  bool solverIsFB = false, pendingFB = false;
+  std::optional<app::FootbridgeState> fb;
+  // --selftest: a cursor position that replaces the real one, and what the test remembers
+  std::optional<std::array<double, 2>> fakeCursor;
+  int stFrame = -1;
+  V3 stPoint0{};
+  double stBox0 = 0, stLoadY0 = 0;
+  uint64_t stUpdates0 = 0;
+  std::string stFail;
 
   double lx() const { return grid.lx(); }
   double lz() const { return grid.lz(); }
 
   void startScene(const app::Scene* sc) {
     scene = sc;
-    topopt::SolverParams p = solver->params();
-    p.gamma = sc->gamma; p.loadPad = sc->loadPad;
-    solver->setParams(p);
+    if (!solver || sc->footbridge != solverIsFB) {  // the footbridge and the other scenes need different solvers
+      renderer.reset();
+      solver.reset();
+      gpu.waitIdle();
+      solver = std::make_unique<topopt::Solver>(gpu.device, grid, app::solverParams(*sc));
+      solverIsFB = sc->footbridge;
+      createRenderer();
+    }
+    solver->setParams(app::solverParams(*sc, solver->params()));
     solver->setScene(sc->supports);
-    load = sc->load; pendingLoad = false;
-    solver->setLoad(load);
+    pendingLoad = false; pendingFB = false; drag = {}; hover = -1;
+    if (sc->footbridge) {
+      fb.emplace();
+      fb->cfg = app::defaultFootbridgeConfig(lx(), lz());
+      fb->rebuild(grid.ny);
+      solver->setPrimitives(fb->prims, {.ribbonLoad = true, .totalF = fb->cfg.totalF});
+    } else {
+      fb.reset();
+      solver->clearRegions();
+      load = sc->load;
+      solver->setLoad(load);
+    }
     solver->init();
-    cam.el = sc->camEl; cam.dist = sc->camDist;
+    cam = sc->cam;
     updates = 0; acc = 0; needVolume = true; readyAt = -1;
   }
 
@@ -213,9 +245,6 @@ struct App {
     grid = {2 * n, n, n};
     renderer.reset();
     solver.reset();
-    gpu.waitIdle();
-    solver = std::make_unique<topopt::Solver>(gpu.device, grid, topopt::SolverParams{});
-    createRenderer();
     cEst = rEst = -1; kf = args.k > 0 ? args.k : 1;
     startScene(scene);
   }
@@ -329,7 +358,7 @@ struct App {
   // ---- camera basis (as the renderer's setView) and projection to window pixels
   struct Basis { V3 eye, fw, rt, up; double t, W, H; };
   Basis camBasis() const {
-    const V3 tgt{lx() / 2, 0.45, lz() / 2};
+    const V3 tgt = cam.target ? *cam.target : V3{lx() / 2, 0.45, lz() / 2};
     const double c = std::cos(cam.el);
     const V3 eye{tgt[0] + cam.dist * c * std::sin(cam.az), tgt[1] + cam.dist * std::sin(cam.el), tgt[2] + cam.dist * c * std::cos(cam.az)};
     const V3 fw = nrm(sub(tgt, eye)), rt = nrm(cross(fw, {0, 1, 0})), up = cross(rt, fw);
@@ -389,8 +418,68 @@ struct App {
     }
     return best;
   }
+  // footbridge handles: the inner control points of the spline and the centre of the clearance box
+  struct FbHandle { int id; V3 p; double x, y, z; };
+  std::vector<FbHandle> fbHandles(const Basis& B) const {
+    std::vector<FbHandle> hs;
+    auto add1 = [&](int id, const V3& p) {
+      FbHandle h{id, p, 0, 0, dot(sub(p, B.eye), B.fw)};
+      if (project(B, p, h.x, h.y)) hs.push_back(h);
+    };
+    for (size_t i = 1; i + 1 < fb->cfg.points.size(); i++) add1(10 + int(i), fb->cfg.points[i]);
+    if (fb->cfg.clearBox.enabled) add1(100, {fb->cfg.clearBox.cx, fb->cfg.clearBox.cy, fb->cfg.clearBox.cz});
+    return hs;
+  }
+  int hitFootbridge(double x, double y, V3& p) const {
+    int best = -1;
+    double bz = 1e30;
+    for (const FbHandle& h : fbHandles(camBasis())) {
+      if (std::hypot(x - h.x, y - h.y) <= 16 * ui() && h.z < bz) { bz = h.z; best = h.id; p = h.p; }
+    }
+    return best;
+  }
+  void buildFootbridgeUI(Shapes& sh) const {
+    const Basis B = camBasis();
+    const double s = ui();
+    auto pt = [&](const V3& p, double& x, double& y) { return project(B, p, x, y); };
+    // distributed load: thin arrows pointing down onto the deck
+    for (const auto& ar : fb->glyph.arrows) {
+      double tx, ty, ux, uy;
+      if (!pt(ar.tip, tx, ty) || !pt(ar.tail, ux, uy)) continue;
+      const double dx = tx - ux, dy = ty - uy, len = std::hypot(dx, dy);
+      if (len < 2) continue;
+      const double ex = dx / len, ey = dy / len, head = std::max(4.5 * s, std::min(len * 0.45, 0.26 * len)), hw = head * 0.36;
+      const Color c{0.75f, 0.36f, 0.34f, float(0.8 * ar.alpha)};
+      sh.line(ux, uy, tx - ex * head, ty - ey * head, 1.35 * s, c);
+      sh.tri(tx, ty, tx - ex * head - ey * hw, ty - ey * head + ex * hw, tx - ex * head + ey * hw, ty - ey * head - ex * hw, c);
+    }
+    // the deck's centerline: white underlay, blue line
+    for (int pass = 0; pass < 2; pass++) {
+      for (size_t i = 0; i + 1 < fb->samples.size(); i++) {
+        double x0, y0, x1, y1;
+        if (pt(fb->samples[i], x0, y0) && pt(fb->samples[i + 1], x1, y1))
+          sh.line(x0, y0, x1, y1, (pass == 0 ? 4.6 : 2.2) * s, pass == 0 ? Color{1, 1, 1, 0.72f} : Color{0.10f, 0.38f, 0.78f, 0.9f});
+      }
+    }
+    for (size_t i : {size_t(0), fb->cfg.points.size() - 1}) {  // fixed ends
+      double x, y;
+      if (pt(fb->cfg.points[i], x, y)) { sh.disc(x, y, 5 * s, {0.37f, 0.38f, 0.42f, 1}); sh.disc(x, y, 3.5 * s, {0.92f, 0.93f, 0.94f, 1}); }
+    }
+    std::vector<FbHandle> hs = fbHandles(B);
+    std::sort(hs.begin(), hs.end(), [](const FbHandle& a, const FbHandle& b) { return a.z > b.z; });
+    for (const FbHandle& h : hs) {
+      const bool box = h.id == 100;
+      const bool active = (drag.kind == 4 && 10 + drag.index == h.id) || (drag.kind == 5 && box), hov = drag.kind == 0 && hover == h.id;
+      const Color accent = box ? Color{0.90f, 0.38f, 0.09f, 1} : Color{0.16f, 0.47f, 0.84f, 1};
+      const double r = (8 + (active ? 2 : hov ? 1.2 : 0)) * s;
+      if (active || hov) sh.disc(h.x, h.y, r + (active ? 6 : 4) * s, {accent.r, accent.g, accent.b, active ? 0.35f : 0.22f});
+      sh.disc(h.x, h.y, r + 1.5 * s, active ? Color{1, 1, 1, 1} : (box ? Color{0.76f, 0.30f, 0.06f, 1} : Color{0.11f, 0.11f, 0.12f, 1}));
+      sh.disc(h.x, h.y, r, active ? accent : (box ? Color{1, 0.96f, 0.92f, 1} : Color{1, 1, 1, 1}));
+    }
+  }
   void buildGizmo(Shapes& sh) const {
     if (!solver || !solver->ready()) return;
+    if (fb) { buildFootbridgeUI(sh); return; }
     const Gizmo G = gizmoGeom();
     if (!G.ok) return;
     const double s = ui();
@@ -425,6 +514,7 @@ struct App {
 
   // ---- input
   void cursorPixels(double& x, double& y) const {
+    if (fakeCursor) { x = (*fakeCursor)[0]; y = (*fakeCursor)[1]; return; }
     int ww = 1, wh = 1;
     glfwGetWindowSize(window, &ww, &wh);
     glfwGetCursorPos(window, &x, &y);
@@ -435,10 +525,18 @@ struct App {
     if (action == GLFW_RELEASE) { drag.kind = 0; return; }
     double x, y;
     cursorPixels(x, y);
-    Gizmo G;
-    const int h = solver && solver->ready() ? hitGizmo(x, y, G) : -1;
     drag = {};
     drag.lastX = x; drag.lastY = y;
+    if (fb) {  // spline handles and the clearance box; anything else orbits
+      V3 p{};
+      const int h = solver && solver->ready() ? hitFootbridge(x, y, p) : -1;
+      if (h < 0) { drag.kind = 1; return; }
+      drag.p0 = p;
+      if (h == 100) drag.kind = 5; else { drag.kind = 4; drag.index = h - 10; }
+      return;
+    }
+    Gizmo G;
+    const int h = solver && solver->ready() ? hitGizmo(x, y, G) : -1;
     if (h < 0) { drag.kind = 1; return; }
     drag.p0 = G.p; drag.m0x = x; drag.m0y = y;
     if (h == 3) drag.kind = 3;
@@ -449,7 +547,16 @@ struct App {
     cursorPixels(x, y);
     if (drag.kind == 0) {
       Gizmo G;
-      hover = solver && solver->ready() ? hitGizmo(x, y, G) : -1;
+      V3 p{};
+      if (!solver || !solver->ready()) hover = -1;
+      else hover = fb ? hitFootbridge(x, y, p) : hitGizmo(x, y, G);
+    } else if (drag.kind == 4 || drag.kind == 5) {  // in the plane through the start point, facing the camera
+      const Basis B = camBasis();
+      const V3 dir = rayDir(B, x, y);
+      const V3 p = add(B.eye, mul(dir, dot(sub(drag.p0, B.eye), B.fw) / dot(dir, B.fw)));
+      if (drag.kind == 4) fb->movePoint(size_t(drag.index), p, lx(), lz()); else fb->moveBox(p, lx(), lz());
+      fb->rebuild(grid.ny);
+      pendingFB = true;
     } else if (drag.kind == 1) {
       const double s = 3.2 / fbW;
       cam.az -= (x - drag.lastX) * s;
@@ -470,7 +577,7 @@ struct App {
     if (key == GLFW_KEY_ESCAPE) glfwSetWindowShouldClose(window, 1);
     else if (key == GLFW_KEY_SPACE) running = !running;
     else if (key == GLFW_KEY_R) startScene(scene);
-    else if (key >= GLFW_KEY_1 && key <= GLFW_KEY_3) startScene(&app::scenes()[size_t(key - GLFW_KEY_1)]);
+    else if (key >= GLFW_KEY_1 && key <= GLFW_KEY_4) startScene(&app::scenes()[size_t(key - GLFW_KEY_1)]);
     else if (key == GLFW_KEY_G) {
       const uint32_t sizes[] = {64, 128, 192, 256};
       size_t i = 0;
@@ -505,6 +612,10 @@ struct App {
     const bool ready = solver->ready();
     if (ready && readyAt < 0) { readyAt = now; lastFrameT = -1; frameMs.clear(); gpuMs.clear(); reportUpdates0 = updates; }
     if (ready && pendingLoad) { solver->setLoad(load); pendingLoad = false; needVolume = true; }
+    if (ready && fb && pendingFB) {  // moved handles: the new regions are evaluated at the start of this frame's update
+      solver->setPrimitives(fb->prims, {.ribbonLoad = true, .totalF = fb->cfg.totalF});
+      pendingFB = false; needVolume = true;
+    }
 
     wgpu::SurfaceTexture st;
     surface.GetCurrentTexture(&st);
@@ -526,8 +637,9 @@ struct App {
       d.timestampWrites = &tw;
       enc.BeginComputePass(&d).End();
     }
+    solver->encodeControls(enc);
     for (uint32_t k = 0; k < kUsed; k++) solver->encodeStep(enc);
-    renderer->setView(cam, load, scene->supports);
+    renderer->setView(cam, load, scene->supports, fb ? fb->viewExtras(drag.kind == 5 || (drag.kind == 0 && hover == 100)) : topopt::ViewExtras{});
     // the volume (display bytes, gradient, bricks, pyramid) is rebuilt only when phi changed; camera-only frames just march
     renderer->encodeToStorage(enc, imageView, wgpu::TextureFormat::RGBA8Unorm, kUsed > 0 || needVolume);
     needVolume = false;
@@ -601,6 +713,57 @@ struct App {
     }
   }
 
+  // --selftest, once per frame: -1 while it runs, then 0 (passed) or 1
+  int selfTest() {
+    if (!solver || !solver->ready()) return -1;
+    const int f = ++stFrame;
+    const double s = ui();
+    auto press = [&](double x, double y, int kind) {
+      fakeCursor = {x, y};
+      onCursor();
+      onMouseButton(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS);
+      if (drag.kind != kind) stFail += " a press on a handle started drag kind " + std::to_string(drag.kind) + " instead of " + std::to_string(kind) + ";";
+    };
+    auto moveBy = [&](double dx, double dy) { if (!fakeCursor) return; (*fakeCursor)[0] += dx; (*fakeCursor)[1] += dy; onCursor(); };
+    auto release = [&] { onMouseButton(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE); fakeCursor.reset(); };
+    auto pressHandle = [&](int id, int kind) {
+      for (const FbHandle& h : fbHandles(camBasis())) if (h.id == id) { press(h.x, h.y, kind); return; }
+      stFail += " handle " + std::to_string(id) + " is not on screen;";
+    };
+    if (f == 60) stUpdates0 = updates;
+    if (fb) {  // control point 3 up and sideways, then the clearance box
+      if (f == 60) { stPoint0 = fb->cfg.points[3]; stBox0 = fb->cfg.clearBox.cz; pressHandle(13, 4); }
+      else if (f > 60 && f <= 72) moveBy(2 * s, -5 * s);
+      else if (f == 73) release();
+      else if (f == 90) pressHandle(100, 5);
+      else if (f > 90 && f <= 102) moveBy(12 * s, -6 * s);
+      else if (f == 103) release();
+    } else {   // the load down along the gizmo's vertical arrow
+      if (f == 60) { stLoadY0 = load.cy; const Gizmo G = gizmoGeom(); press(G.cx + 0.7 * (G.axes[1].tipX - G.cx), G.cy + 0.7 * (G.axes[1].tipY - G.cy), 2); }
+      else if (f > 60 && f <= 72) moveBy(0, 5 * s);
+      else if (f == 73) release();
+    }
+    if (f == 150) solver->requestStats();
+    if (f < 200) return -1;
+    const topopt::Stats& st = solver->stats();
+    std::printf("selftest %s %ux%ux%u: ", scene->key.c_str(), grid.nx, grid.ny, grid.nz);
+    if (fb) {
+      const V3& q = fb->cfg.points[3];
+      std::printf("control point 3 (%.3f, %.3f, %.3f) -> (%.3f, %.3f, %.3f), clearance box cz %.3f -> %.3f, ", stPoint0[0], stPoint0[1], stPoint0[2], q[0], q[1], q[2],
+                  stBox0, fb->cfg.clearBox.cz);
+      if (q == stPoint0) stFail += " the control point did not move;";
+      if (fb->cfg.clearBox.cz == stBox0) stFail += " the clearance box did not move;";
+    } else {
+      std::printf("load height %.3f -> %.3f, ", stLoadY0, load.cy);
+      if (load.cy == stLoadY0) stFail += " the load did not move;";
+    }
+    std::printf("%llu updates since the first drag, J %.4f, %.2f%% material\n", (unsigned long long)(updates - stUpdates0), st.J, 100 * st.volFrac);
+    if (!(updates > stUpdates0)) stFail += " no updates;";
+    if (!(solver->statsSerial() > 0 && std::isfinite(st.J) && st.volFrac > 0.005 && st.volFrac < 0.6)) stFail += " implausible statistics;";
+    std::printf("selftest %s\n", stFail.empty() ? "passed" : ("FAILED:" + stFail).c_str());
+    return stFail.empty() ? 0 : 1;
+  }
+
   void report() const {
     auto pct = [](std::vector<double> v, double q) { if (v.empty()) return 0.0; std::sort(v.begin(), v.end()); return v[std::min(v.size() - 1, size_t(q * double(v.size())))]; };
     const double span = lastFrameT - readyAt;
@@ -659,10 +822,12 @@ int run(const Args& args) {
 
   app.createSolver();
   app.fpsT0 = glfwGetTime();
+  int testResult = -1;
   while (!glfwWindowShouldClose(app.window)) {
     glfwPollEvents();
     app.frame();
-    if (app.args.report > 0 && app.readyAt >= 0 && glfwGetTime() - app.readyAt >= app.args.report) break;
+    if (app.args.selftest) { testResult = app.selfTest(); if (testResult >= 0) break; }
+    else if (app.args.report > 0 && app.readyAt >= 0 && glfwGetTime() - app.readyAt >= app.args.report) break;
   }
   if (app.args.report > 0) { app.report(); std::fflush(stdout); }
   // everything that lives on the GPU goes before the window and its display connection (App's destructor)
@@ -671,7 +836,7 @@ int run(const Args& args) {
   app.solver.reset();
   app.surface.Unconfigure();
   glfwSetWindowUserPointer(app.window, nullptr);
-  return 0;
+  return app.args.selftest && testResult != 0 ? 1 : 0;
 }
 
 }  // namespace

@@ -1,6 +1,5 @@
 // Writes the expanded WGSL of the shader variants the library uses into a directory, one file per variant, for
-// comparison against the JavaScript generators during the migration (scratch/fable/cpp/compare_render_wgsl.mjs) and
-// for inspection.
+// inspection and for the comparison against the retired JavaScript generators (cpp/tools/migration/render_wgsl_compare.mjs).
 //   topopt_wgsl_dump <outdir> [config]      config: studio (default) | classic | studio-smooth1 | classic-smooth2 | ...
 #include "topopt/topopt.h"
 

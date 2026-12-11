@@ -1,4 +1,5 @@
-// Solver kernel 'cfactor'. The $-braced names are parameters that cpp/src/solver.cpp fills in.
+// Solver kernel family 'cfactor'.
+// The $-braced names are numeric parameters; cpp/src/solver.cpp sets both.
 struct CoarseU {
   nex: u32, ney: u32, nez: u32, n: u32,
   nnx: u32, nny: u32, stride: u32, nPlane: u32,
@@ -8,7 +9,6 @@ struct CoarseU {
 @group(0) @binding(2) var<storage, read> EC: array<f32>;
 @group(0) @binding(3) var<storage, read> K0: array<f32>;
 @group(0) @binding(4) var<storage, read> MASK: array<u32>;
-
 var<workgroup> maxd: f32;
 var<workgroup> sing: u32;
 var<workgroup> od: array<f32, 1024>;
@@ -32,7 +32,6 @@ fn main(@builtin(local_invocation_index) lid: u32) {
   let tri = n * (n + 1u) / 2u;
   for (var t = lid; t < tri; t += 256u) { L[t] = 0.0; }
   storageBarrier(); workgroupBarrier();
-
   let nex = i32(P.nex); let ney = i32(P.ney); let nez = i32(P.nez);
   let nnx = P.nnx; let nny = P.nny;
   for (var i = lid; i < n; i += 256u) {
@@ -57,7 +56,6 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     }
   }
   storageBarrier(); workgroupBarrier();
-
   for (var i = lid; i < n; i += 256u) { od[i] = L[i * (i + 1u) / 2u + i]; }
   workgroupBarrier();
   if (lid == 0u) {
@@ -67,7 +65,6 @@ fn main(@builtin(local_invocation_index) lid: u32) {
   }
   workgroupBarrier();
   let thr = 1e-7 * workgroupUniformLoad(&maxd);
-
   for (var i = lid; i < n; i += 256u) {
     let ro = i * (i + 1u) / 2u;
     if (od[i] < thr || od[i] == 0.0) {
@@ -80,10 +77,8 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     }
   }
   storageBarrier(); workgroupBarrier();
-
   for (var i = lid; i < n; i += 256u) { od[i] = L[i * (i + 1u) / 2u + i]; }
   workgroupBarrier();
-
   for (var k = 0u; k < n; k++) {
     let kd = k * (k + 1u) / 2u + k;
     if (lid == 0u) {
@@ -101,7 +96,6 @@ fn main(@builtin(local_invocation_index) lid: u32) {
       colK[i] = v;
     }
     storageBarrier(); workgroupBarrier();
-
     let m = n - k - 1u;
     let pairs = m * (m + 1u) / 2u;
     for (var t = lid; t < pairs; t += 256u) {

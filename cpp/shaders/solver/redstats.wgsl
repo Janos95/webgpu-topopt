@@ -1,4 +1,5 @@
-// Solver kernel 'redstats'. The $-braced names are parameters that cpp/src/solver.cpp fills in.
+// Solver kernel family 'redstats'.
+// The $-braced names are numeric parameters; cpp/src/solver.cpp sets both.
 struct U {
   nparts: u32, base: u32, rrSlot: u32, gslot: u32,
   ffslot: u32, gmax: f32, sPrevOpen: u32, sPrevRZ: u32,
@@ -8,6 +9,7 @@ struct U {
 @group(0) @binding(1) var<storage, read> PART: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> S: array<f32>;
 var<workgroup> sh: array<vec2f, 256>;
+
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_index) lid: u32) {
   var acc = vec2f(0.0);

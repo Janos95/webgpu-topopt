@@ -4,9 +4,9 @@
 
 const NE: f32 = 2.0;
 struct Uni { eye: vec4f, fw: vec4f, rt: vec4f, up: vec4f, light: vec4f, load: vec4f, img: vec4f, load2: vec4f,
-  slo: array<vec4f, 4>, shi: array<vec4f, 4>,
+  slo: array<vec4f, 6>, shi: array<vec4f, 6>,
   skip: vec4f, // x: primary empty threshold on the brick value, y: shadow threshold, z: brick edge in cells
-  alo: vec4f, ahi: vec4f, // bounding box of the load arrows
+  alo: vec4f, ahi: vec4f, // bounding box of the load arrows; alo.w > 0.5: arrows are shown
   bd: vec4f }; // brick grid size
 @group(0) @binding(0) var<uniform> U: Uni;
 @group(0) @binding(1) var T: texture_3d<f32>;
@@ -71,7 +71,7 @@ fn render(pix: vec2u) -> vec3f {
   // arrows: sphere trace, only for rays that reach the arrows' bounding box
   var tA = 1e9;
   let ab = boxHit(o, d, U.alo.xyz, U.ahi.xyz);
-  if (ab.y >= ab.x) { var t = 0.0;
+  if (U.alo.w > 0.5 && ab.y >= ab.x) { var t = 0.0;
     for (var k = 0; k < 160; k++) { let dd = sdArrows(o + t * d); if (dd < 0.0005) { tA = t; break; } t += dd; if (t > 50.0) { break; } } }
   // supports (clamped regions), drawn as hatched violet slabs
   var tW = 1e9;

@@ -77,6 +77,9 @@ topopt::Stats readStats(const Gpu& gpu, topopt::Solver& solver);
 // 8-bit RGBA PNG (stored, no compression library needed)
 void writePng(const std::string& path, uint32_t width, uint32_t height, const uint8_t* rgba);
 
+// FNV-1a, 64 bit: fingerprints of fields and frames for the regression checks (cpp/tests)
+uint64_t fnv1a(const void* data, size_t size);
+
 std::vector<uint8_t> readFile(const std::string& path);
 void writeFile(const std::string& path, const void* data, size_t size);
 

@@ -7,7 +7,7 @@ if(EMSCRIPTEN)
 endif()
 
 # native host helpers (Dawn device, blocking readback, PNG, GPU timing)
-add_library(topopt_native STATIC common/native.cpp common/png.cpp)
+add_library(topopt_native STATIC common/native.cpp common/png.cpp common/footbridge.cpp common/overlay.cpp)
 target_include_directories(topopt_native PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(topopt_native PUBLIC topopt::topopt topopt_webgpu_impl)
 
@@ -21,6 +21,9 @@ if(TOPOPT_BUILD_TOOLS)
 
   add_executable(topopt_solver_check ../tools/solver_check.cpp)
   target_link_libraries(topopt_solver_check PRIVATE topopt_native)
+
+  add_executable(topopt_footbridge_dump ../tools/footbridge_dump.cpp)
+  target_link_libraries(topopt_footbridge_dump PRIVATE topopt_native)
 endif()
 
 if(TOPOPT_BUILD_APPS)

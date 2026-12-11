@@ -73,7 +73,7 @@ if(EMSCRIPTEN AND TOPOPT_BUILD_APPS)
 endif()
 
 # ---------------------------------------------------------------- shaders -> generated source
-file(GLOB_RECURSE TOPOPT_WGSL_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.wgsl")
+file(GLOB_RECURSE TOPOPT_WGSL_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.wgsl" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.txt")
 set(TOPOPT_WGSL_CPP "${CMAKE_CURRENT_BINARY_DIR}/generated/topopt_wgsl_embedded.cpp")
 add_custom_command(
   OUTPUT "${TOPOPT_WGSL_CPP}"
@@ -87,6 +87,7 @@ add_custom_command(
 add_library(topopt STATIC
   src/renderer.cpp
   src/solver.cpp
+  src/spline.cpp
   src/wgsl.cpp
   "${TOPOPT_WGSL_CPP}")
 add_library(topopt::topopt ALIAS topopt)

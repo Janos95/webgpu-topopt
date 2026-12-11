@@ -1,4 +1,5 @@
-// Solver kernel 'dobj'. The $-braced names are parameters that cpp/src/solver.cpp fills in.
+// Solver kernel family 'dobj'.
+// The $-braced names are numeric parameters; cpp/src/solver.cpp sets both.
 struct U { nex: u32, ney: u32, nez: u32, n: u32,
            emin: f32, e0: f32, nun: f32, gamn: f32,
            eps: f32, mv: f32, sbase: u32, s0: f32,
@@ -9,12 +10,14 @@ struct U { nex: u32, ney: u32, nez: u32, n: u32,
 @group(0) @binding(2) var<storage, read_write> PART: array<vec4f>;
 
 fn Ei(x: f32) -> f32 { let t = max(x, 0.0); return P.emin + (t * t) * (P.e0 - P.emin); }
+
 fn dEi(x: f32) -> f32 { let t = max(x, 0.0); return 2.0 * t * (P.e0 - P.emin); }
+
 fn d2Ei(x: f32) -> f32 { return select(0.0, 2.0 * (P.e0 - P.emin), x > 0.0); }
+
 fn psi(x: f32) -> f32 { return x * x * (1.0 - x) * (1.0 - x); }
+
 fn dpsi(x: f32) -> f32 { return 2.0 * x * (1.0 - x) * (1.0 - 2.0 * x); }
-
-
 var<workgroup> shP: array<f32, 578>;
 var<workgroup> shRed: array<vec4f, 256>;
 
@@ -26,13 +29,11 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
   let ex = bx + lx; let ey = by + ly;
   let validXY = (ex < P.nex && ey < P.ney);
   let sxy = P.nex * P.ney;
-
   for (var t = lidx; t < 289u; t += 256u) {
     let tx = bx + (t % 17u); let ty = by + (t / 17u);
     shP[t] = select(0.0, PHI[bz0 * sxy + ty * P.nex + tx], tx < P.nex && ty < P.ney && bz0 < P.nez);
   }
   workgroupBarrier();
-
   var acc = vec4f(0.0);
   var curSlot = 0u;
   for (var ez = bz0; ez < bz1; ez++) {
@@ -58,7 +59,6 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
     workgroupBarrier();
     curSlot = nxtSlot;
   }
-
   shRed[lidx] = acc;
   workgroupBarrier();
   for (var st = 128u; st > 0u; st >>= 1u) {

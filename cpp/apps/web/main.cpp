@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,9 @@ struct WebApp {
   topopt::Camera cam;
   topopt::Load load;
   bool pendingLoad = false, needVolume = true, viewDirty = true, running = true, busy = true, announced = false;
+  // footbridge scene: its own solver (f32 work vectors), control points and clearance box edited by the page
+  bool solverIsFB = false, pendingFB = false, fbHighlight = false;
+  std::optional<app::FootbridgeState> fb;
   // scheduler: updates per frame from the GPU time of the previous frames (see page notes in 3d.html)
   double manualK = -1, targetMs = 14, budget = 14, maxpix = 1.0e6, kf = 1, acc = 0, cEst = -1, rEst = -1;
   int inflight = 0;
@@ -119,9 +123,8 @@ void onDevice() {
   std::snprintf(m, sizeof m, "Allocating the %u\xC3\x97%u\xC3\x97%u grid\xE2\x80\xA6", a.grid.nx, a.grid.ny, a.grid.nz);
   tp_event("message", m);
   try {
-    topopt::SolverParams p;
-    p.gamma = a.scene->gamma; p.loadPad = a.scene->loadPad;
-    a.solver = std::make_unique<topopt::Solver>(a.device, a.grid, p);
+    a.solver = std::make_unique<topopt::Solver>(a.device, a.grid, app::solverParams(*a.scene));
+    a.solverIsFB = a.scene->footbridge;
     tp_event("device", "");
   } catch (const std::exception& e) {
     fail(std::string("Error: ") + e.what());
@@ -134,14 +137,29 @@ void startScene(const app::Scene* sc) {
   a.scene = sc;
   tp_event("message", "Setting up the scene\xE2\x80\xA6");
   try {
-    topopt::SolverParams p = a.solver->params();
-    p.gamma = sc->gamma; p.loadPad = sc->loadPad;
-    a.solver->setParams(p);
+    if (sc->footbridge != a.solverIsFB) {  // the footbridge and the other scenes need different solvers
+      a.renderer.reset();
+      a.solver.reset();
+      a.solver = std::make_unique<topopt::Solver>(a.device, a.grid, app::solverParams(*sc));
+      a.solverIsFB = sc->footbridge;
+      if (a.W) createRenderer();
+    }
+    a.solver->setParams(app::solverParams(*sc, a.solver->params()));
     a.solver->setScene(sc->supports);
-    a.load = sc->load; a.pendingLoad = false;
-    a.solver->setLoad(a.load);
+    a.pendingLoad = false; a.pendingFB = false; a.fbHighlight = false;
+    if (sc->footbridge) {
+      a.fb.emplace();
+      a.fb->cfg = app::defaultFootbridgeConfig(a.grid.lx(), a.grid.lz());
+      a.fb->rebuild(a.grid.ny);
+      a.solver->setPrimitives(a.fb->prims, {.ribbonLoad = true, .totalF = a.fb->cfg.totalF});
+    } else {
+      a.fb.reset();
+      a.solver->clearRegions();
+      a.load = sc->load;
+      a.solver->setLoad(a.load);
+    }
     a.solver->init();
-    a.cam.el = sc->camEl; a.cam.dist = sc->camDist;
+    a.cam = sc->cam;
     a.updates = 0; a.encoded = 0; a.acc = 0; a.startT = emscripten_get_now();
     a.needVolume = true; a.viewDirty = true;
   } catch (const std::exception& e) {
@@ -183,7 +201,8 @@ void frame(double now) {
     a.solver->setLoad(a.load);
     a.pendingLoad = false; a.viewDirty = true; a.needVolume = true;
   }
-  if (!a.running && !a.viewDirty) return;
+  const bool hasPendingFB = a.fb && a.pendingFB;
+  if (!a.running && !a.viewDirty && !hasPendingFB) return;
   uint32_t kUsed = 0;
   if (a.running) { a.acc += a.kf; kUsed = uint32_t(std::floor(a.acc)); a.acc -= kUsed; }
   wgpu::CommandEncoder enc = a.device.CreateCommandEncoder();
@@ -196,9 +215,15 @@ void frame(double now) {
     d.timestampWrites = &tw;
     enc.BeginComputePass(&d).End();
   }
+  if (hasPendingFB) {  // moved handles: new regions and load map, in this frame's encoder
+    a.fb->rebuild(a.grid.ny);
+    a.solver->setPrimitives(a.fb->prims, {.ribbonLoad = true, .totalF = a.fb->cfg.totalF});
+    a.solver->encodeControls(enc);
+    a.pendingFB = false; a.viewDirty = true; a.needVolume = true;
+  }
   for (uint32_t k = 0; k < kUsed; k++) a.solver->encodeStep(enc);
   a.encoded += kUsed;
-  a.renderer->setView(a.cam, a.load, a.scene->supports);
+  a.renderer->setView(a.cam, a.load, a.scene->supports, a.fb ? a.fb->viewExtras(a.fbHighlight) : topopt::ViewExtras{});
   // the volume (display bytes, gradient, bricks, pyramid) is rebuilt only when phi changed; camera-only frames just march
   const bool volume = kUsed > 0 || a.needVolume;
   bool copied = false;
@@ -276,7 +301,7 @@ EMSCRIPTEN_KEEPALIVE void tp_init(int ny, int sceneIndex, int readback, int clas
   A->readback = readback != 0; A->classic = classic != 0;
   A->targetMs = A->budget = budget; A->maxpix = maxpix; A->manualK = manualK;
   if (manualK > 0) A->kf = manualK;
-  A->cam.az = 0.75; A->cam.fov = 32;
+  A->cam = A->scene->cam;
   A->instance = wgpu::CreateInstance(nullptr);
   wgpu::RequestAdapterOptions ao;
   ao.powerPreference = wgpu::PowerPreference::HighPerformance;
@@ -318,9 +343,50 @@ EMSCRIPTEN_KEEPALIVE void tp_resize(int w, int h) {
   A->W = uint32_t(w); A->H = uint32_t(h);
   try { createRenderer(); } catch (const std::exception& e) { fail(std::string("Error: ") + e.what()); }
 }
-EMSCRIPTEN_KEEPALIVE void tp_set_camera(double az, double el, double dist, double fov) {
+EMSCRIPTEN_KEEPALIVE void tp_set_camera(double az, double el, double dist, double fov, int hasTarget, double tx, double ty, double tz) {
   if (!A) return;
   A->cam.az = az; A->cam.el = el; A->cam.dist = dist; A->cam.fov = fov; A->viewDirty = true;
+  if (hasTarget) A->cam.target = std::array<double, 3>{tx, ty, tz}; else A->cam.target.reset();
+}
+// footbridge: move control point i / the clearance box (the page clamps them); highlight the box while it is
+// hovered or dragged. The new regions go to the solver with the next frame.
+EMSCRIPTEN_KEEPALIVE void tp_fb_set_point(int i, double x, double y, double z) {
+  if (!A || !A->fb || i < 0 || size_t(i) >= A->fb->cfg.points.size()) return;
+  A->fb->cfg.points[size_t(i)] = {x, y, z};
+  A->fb->rebuild(A->grid.ny);
+  A->pendingFB = true; A->viewDirty = true;
+}
+EMSCRIPTEN_KEEPALIVE void tp_fb_set_box(double cx, double cy, double cz) {
+  if (!A || !A->fb) return;
+  A->fb->cfg.clearBox.cx = cx; A->fb->cfg.clearBox.cy = cy; A->fb->cfg.clearBox.cz = cz;
+  A->pendingFB = true; A->viewDirty = true;
+}
+EMSCRIPTEN_KEEPALIVE void tp_fb_highlight(int on) {
+  if (!A || A->fbHighlight == (on != 0)) return;
+  A->fbHighlight = on != 0; A->viewDirty = true;
+}
+// footbridge state for the page's overlay: {points, samples, clearBox, loadGlyph: {arrowLen, arrows: [{tip, tail, alpha}]}}
+EMSCRIPTEN_KEEPALIVE const char* tp_fb_json() {
+  static std::string s;
+  s.clear();
+  if (!A || !A->fb) return (s = "null").c_str();
+  char b[256];
+  auto v3 = [&](const app::Vec3& p) { std::snprintf(b, sizeof b, "[%.17g,%.17g,%.17g]", p[0], p[1], p[2]); return std::string(b); };
+  auto list = [&](const std::vector<app::Vec3>& ps) { std::string o = "["; for (size_t i = 0; i < ps.size(); i++) o += (i ? "," : "") + v3(ps[i]); return o + "]"; };
+  const app::FootbridgeState& f = *A->fb;
+  const app::ClearBox& c = f.cfg.clearBox;
+  s = "{\"points\":" + list(f.cfg.points) + ",\"samples\":" + list(f.samples);
+  std::snprintf(b, sizeof b, ",\"clearBox\":{\"enabled\":%s,\"cx\":%.17g,\"cy\":%.17g,\"cz\":%.17g,\"sx\":%.17g,\"sy\":%.17g,\"sz\":%.17g}", c.enabled ? "true" : "false",
+                c.cx, c.cy, c.cz, c.sx, c.sy, c.sz);
+  s += b;
+  std::snprintf(b, sizeof b, ",\"loadGlyph\":{\"arrowLen\":%.17g,\"arrows\":[", f.glyph.arrowLen);
+  s += b;
+  for (size_t i = 0; i < f.glyph.arrows.size(); i++) {
+    char al[64];
+    std::snprintf(al, sizeof al, ",\"alpha\":%.17g}", f.glyph.arrows[i].alpha);
+    s += std::string(i ? "," : "") + "{\"tip\":" + v3(f.glyph.arrows[i].tip) + ",\"tail\":" + v3(f.glyph.arrows[i].tail) + al;
+  }
+  return (s += "]}}").c_str();
 }
 EMSCRIPTEN_KEEPALIVE void tp_set_load(double cx, double cy, double cz) {
   if (!A) return;
@@ -333,14 +399,18 @@ EMSCRIPTEN_KEEPALIVE void tp_frame(double now) {
   if (!A) return;
   try { frame(now); } catch (const std::exception& e) { fail(std::string("Error: ") + e.what()); }
 }
-// scenes for the page's controls: [{key, name, load: {cx, cy, cz, w, wz, F}, cam: {el, dist}}]
+// scenes for the page's controls: [{key, name, footbridge, load: {cx, cy, cz, w, wz, F}, cam: {az, el, dist, fov, target}}]
 EMSCRIPTEN_KEEPALIVE const char* tp_scenes_json() {
   static std::string s;
   s = "[";
   for (const app::Scene& sc : app::scenes()) {
-    char b[512];
-    std::snprintf(b, sizeof b, "%s{\"key\":\"%s\",\"name\":\"%s\",\"load\":{\"cx\":%.17g,\"cy\":%.17g,\"cz\":%.17g,\"w\":%.17g,\"wz\":%.17g,\"F\":%.17g},\"cam\":{\"el\":%.17g,\"dist\":%.17g}}",
-                  s.size() > 1 ? "," : "", sc.key.c_str(), sc.name.c_str(), sc.load.cx, sc.load.cy, sc.load.cz, sc.load.w, sc.load.wz, sc.load.F, sc.camEl, sc.camDist);
+    char b[768], tgt[128] = "null";
+    if (sc.cam.target) std::snprintf(tgt, sizeof tgt, "[%.17g,%.17g,%.17g]", (*sc.cam.target)[0], (*sc.cam.target)[1], (*sc.cam.target)[2]);
+    std::snprintf(b, sizeof b,
+                  "%s{\"key\":\"%s\",\"name\":\"%s\",\"footbridge\":%s,\"load\":{\"cx\":%.17g,\"cy\":%.17g,\"cz\":%.17g,\"w\":%.17g,\"wz\":%.17g,\"F\":%.17g},"
+                  "\"cam\":{\"az\":%.17g,\"el\":%.17g,\"dist\":%.17g,\"fov\":%.17g,\"target\":%s}}",
+                  s.size() > 1 ? "," : "", sc.key.c_str(), sc.name.c_str(), sc.footbridge ? "true" : "false", sc.load.cx, sc.load.cy, sc.load.cz, sc.load.w, sc.load.wz,
+                  sc.load.F, sc.cam.az, sc.cam.el, sc.cam.dist, sc.cam.fov, tgt);
     s += b;
   }
   return (s += "]").c_str();

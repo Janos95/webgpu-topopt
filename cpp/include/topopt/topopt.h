@@ -5,4 +5,5 @@
 
 #include "topopt/renderer.h"
 #include "topopt/solver.h"
+#include "topopt/spline.h"
 #include "topopt/types.h"

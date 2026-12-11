@@ -76,6 +76,12 @@ struct RendererOptions {
   enum class Present { Blit, Fragment } present = Present::Blit;
 };
 
+struct ViewExtras {
+  bool loadArrows = true;
+  struct Box { std::array<double, 3> lo{}, hi{}; bool highlight = false; };
+  std::optional<Box> clearBox;  // domain units
+};
+
 class Renderer {
  public:
   Renderer(const wgpu::Device& device, Grid grid, const wgpu::Buffer& phi, const RendererOptions& options = {});
@@ -87,9 +93,10 @@ class Renderer {
   uint32_t height() const;
   const RendererOptions& options() const;
 
-  // Camera, load arrows and supports (up to 4 are drawn) for the following encode*() calls. Writes one uniform
-  // buffer through the queue.
-  void setView(const Camera& camera, const Load& load, std::span<const Support> supports);
+  // Camera, load arrows and supports (up to 6 are drawn) for the following encode*() calls. Writes one uniform
+  // buffer through the queue. extras: no load arrows (a ribbon load has no patch to point at), a clearance box
+  // drawn as an orange wireframe (studio look).
+  void setView(const Camera& camera, const Load& load, std::span<const Support> supports, const ViewExtras& extras = {});
 
   // Volume prep alone: phi -> display volume, brick grid, transmittance pyramid. Needed once per change of phi.
   void encodeVolume(const wgpu::CommandEncoder& encoder, const PassTimestamps& ts = nullptr);
@@ -110,7 +117,7 @@ class Renderer {
                        wgpu::TextureFormat format = wgpu::TextureFormat::RGBA8Unorm, bool volume = true,
                        const PassTimestamps& ts = nullptr);
 
-  // The 512 bytes last written by setView (for tests).
+  // The 144 floats last written by setView (for tests).
   std::span<const float> viewUniforms() const;
 
   // Expanded WGSL of the shader variants this configuration uses, by name (for tests and inspection).

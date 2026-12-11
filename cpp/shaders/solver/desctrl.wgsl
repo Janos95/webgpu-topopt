@@ -1,4 +1,5 @@
-// Solver kernel 'desctrl'. The $-braced names are parameters that cpp/src/solver.cpp fills in.
+// Solver kernel family 'desctrl'.
+// The $-braced names are numeric parameters; cpp/src/solver.cpp sets both.
 struct CtrlU {
   nSlots: u32, gslot: u32, ffslot: u32, gmax: f32,
   mmInner: u32, mmBase: u32, gateSkip: u32, fuseDobj: u32,
@@ -7,7 +8,6 @@ struct CtrlU {
 @group(0) @binding(1) var<storage, read_write> S: array<f32>;
 @group(0) @binding(2) var<storage, read> TBL: array<vec4u>;
 @group(0) @binding(3) var<storage, read_write> IND: array<vec4u>;
-
 var<workgroup> wMask: u32;
 
 @compute @workgroup_size(64)

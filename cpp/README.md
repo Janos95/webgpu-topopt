@@ -1,18 +1,25 @@
 # topopt (C++)
 
 Realtime 3D phase-field topology optimization on WebGPU as a C++ library, plus thin frontends: a headless
-command-line tool, a native window and the web page (the same C++ built with Emscripten).
+command-line tool, a recorder, a native window and the web page (the same C++ built with Emscripten). This is the
+project's only 3D implementation: the JavaScript one it was ported from is retired (last present in commit 7a7f529).
+The 2D demo (`index.html`, `src/`, `demo/main.js`) is separate and still JavaScript.
 
 ```
-include/topopt/   public API: solver.h (optimizer), renderer.h (volume ray marcher), types.h
+include/topopt/   public API: solver.h (optimizer, prescribed regions), renderer.h (volume ray marcher),
+                  spline.h (deck ribbons from a spline), types.h
 src/              the library: host code against <webgpu/webgpu_cpp.h>, a small WGSL preprocessor
 shaders/          all WGSL (render/, solver/); embedded into the library at build time
 apps/headless/    topopt_headless: benchmarks, stills, videos through ffmpeg
-apps/glfw/        topopt_window: interactive window (orbit camera, load gizmo)
-apps/web/         topopt_web.{js,wasm} + 3d.html + page.js: the web page
-apps/common/      host helpers shared by the native frontends (device, readback, timing, PNG, demo scenes)
+                  topopt_record: the footbridge video (scripted drags, overlay, captions, real-time pacing)
+apps/glfw/        topopt_window: interactive window (orbit camera, load gizmo, footbridge handles)
+apps/web/         the page's module (main.cpp -> topopt_web.js + topopt_web.wasm)
+apps/common/      host helpers shared by the frontends (device, readback, timing, PNG, the demo scenes, the
+                  footbridge example scene and its 2D overlay)
+web/              the web page's static files: page.js and the built module (3d.html in the repository root loads them)
 examples/minimal/ how another project uses the library, in one file
-tools/            fetch_deps.sh, and the check tools the comparison scripts drive
+tests/            check.sh (fingerprints of solver, renderer and recorder results), page_check.mjs (the web page)
+tools/            fetch_deps.sh, build_web.sh, the check tools; migration/: comparisons against the retired JS
 third_party/      downloaded dependencies (gitignored)
 ```
 
@@ -40,18 +47,46 @@ renderer.encodeTo(encoder, surfaceView, surfaceFormat);
 queue.Submit(...);                              // the host submits
 ```
 
-`examples/minimal/main.cpp` is a complete program. Things to know:
+`examples/minimal/main.cpp` is a complete program.
+
+### Prescribed regions and distributed loads
+
+Parts of the design can be prescribed: solid (phi = 1) or void (phi = 0) inside boxes, capsules, spheres and ribbons
+(flat strips between two points, with an optional void headroom above). A ribbon can carry the load: a total downward
+force spread evenly over the nodes of its top surface, instead of the load patch.
+
+```cpp
+std::vector<topopt::Primitive> prims;
+prims.push_back({.kind = topopt::Primitive::Kind::Box, .role = topopt::Primitive::Role::Void,
+                 .a = {0.5, 0.0, 0.2}, .b = {1.5, 0.8, 0.8}});               // keep this box empty
+const auto samples = topopt::sampleSpline(controlPoints);                     // centripetal Catmull-Rom
+for (auto& p : topopt::ribbonPrimitives(samples, {.width = 0.46, .thickness = 1.0 / ny, .loaded = true}))
+  prims.push_back(p);                                                         // a deck along the spline
+solver.setPrimitives(prims, {.ribbonLoad = true, .totalF = 1});               // before init(), or at any time later
+```
+
+`setPrimitives` may be called every frame while something is dragged: the regions are re-evaluated on the GPU at the
+start of the next update, and where a region moved away the design it had covered comes back. Thin prescribed plates
+under a distributed load need `SolverParams::f16Krylov = false` (f32 work vectors; about 40% more solver memory),
+otherwise the state solver stalls. The footbridge scene of the demos (`apps/common/footbridge.h`: four footings, a
+deck through five draggable control points, a movable clearance box) is built from exactly this API; nothing about
+it is in the library.
+
+### Things to know
 
 - `Solver::init()` and `Solver::requestStats()` submit small command buffers of their own, because they need
-  readbacks. Nothing else submits. `setLoad`, `setParams` and `Renderer::setView` write small uniform buffers through
-  the queue, which takes effect immediately: call them between submits, not between two `encodeStep` calls on one
-  encoder.
+  readbacks. Nothing else submits. `setLoad`, `setPrimitives`, `setParams` and `Renderer::setView` write small
+  uniform buffers through the queue, which takes effect immediately: call them between submits, not between two
+  `encodeStep` calls on one encoder.
 - Asynchronous results arrive through WebGPU callbacks. The host keeps WebGPU's event loop going
   (`instance.ProcessEvents()` natively; the browser does it on the web) and calls `solver.update()`.
 - One thread: the thread that owns the device.
 - Grid sizes are multiples of 4 that halve down to a few cells (2n x n x n with n = 32 ... 256 is what the page
-  offers). Solver buffers: about 45 MiB at 128x64x64, 340 MiB at 256x128x128, 2.6 GiB at 512x256x256; the device needs
-  the adapter's `maxBufferSize` / `maxStorageBufferBindingSize` limits for the large grids.
+  offers); regions need nx to be a multiple of 16. Solver buffers: about 45 MiB at 128x64x64, 340 MiB at 256x128x128,
+  2.6 GiB at 512x256x256 (3.6 GiB with f32 work vectors, as the footbridge uses); the device needs the adapter's
+  `maxBufferSize` / `maxStorageBufferBindingSize` limits for the large grids.
+- `nu`, `e0` and `f16Krylov` are fixed when the solver is constructed; the other parameters can change between
+  updates (`setParams`).
 - Errors in arguments throw `std::invalid_argument` / `std::logic_error`; GPU errors go to the device's error
   callback, which belongs to the host.
 
@@ -100,25 +135,47 @@ It pins versions and SHA-256 checksums; everything lands in `cpp/third_party/`, 
 
 **Window** (`topopt_window`): needs GLFW 3.3+. With root, install `libglfw3-dev`; without, `tools/fetch_deps.sh glfw`
 builds GLFW 3.4 locally (it unpacks the distribution's X11/Wayland `-dev` packages into `third_party/sysroot` for
-the headers). Then reconfigure and build. Keys: `1 2 3` scene, `G` grid size, `Space` pause, `R` restart, `L` look,
-`Esc` quit; drag to orbit, wheel to zoom, drag the gizmo to move the load. `--report SECONDS` prints the frame
-pacing and exits; `--platform x11|wayland`, `--present fifo|mailbox|immediate`, `--fullscreen`.
+the headers). Then reconfigure and build. Keys: `1 2 3 4` scene (4: the footbridge), `G` grid size, `Space` pause,
+`R` restart, `L` look, `Esc` quit; drag to orbit, wheel to zoom, drag the gizmo to move the load; on the footbridge
+drag the spline's control points and the clearance box. `--report SECONDS` prints the frame pacing and exits;
+`--selftest` runs scripted drags through the mouse handlers and exits with 0 or 1;
+`--platform x11|wayland`, `--present fifo|mailbox|immediate`, `--fullscreen`.
 Linux (X11 and Wayland) is what has been run; the Win32 surface path is written but untested, macOS needs a
 Metal layer and is not written.
 
-**Web page**:
+**Recorder** (`topopt_record`): the footbridge video. A scripted session (the deck emerges, two control points
+are dragged, the clearance box is pushed under the deck, the camera orbits; 950 frames) is rendered with the cursor,
+the handles and the load glyph drawn over it, plus a label and captions.
+
+```sh
+cpp/build/native/apps/headless/topopt_record --n 256 --size 1920x1080 --timing-runs 2 \
+    --out footbridge.mp4 --ffmpeg node_modules/ffmpeg-static/ffmpeg --stills
+```
+
+Every recorded frame is one frame of the interactive loop (controls, one update, the render at full resolution),
+timed with GPU timestamp queries. The session is first run `--timing-runs` times without readback; each frame is then
+shown for max(1/60 s, its minimum GPU time over the runs), so the video plays at the speed this GPU runs the demo,
+without cuts. Output: `<out>` (H.264, 60 frames/s), `<out>.perupdate.mkv` (one video frame per update),
+`<out>.json` (timings, objective), `<out>.ass` (captions). `--frame-hashes FILE` writes a fingerprint per composited
+frame instead of encoding (no ffmpeg needed).
+
+**Web page**: `3d.html` in the repository root loads `cpp/web/page.js`, which imports `cpp/web/topopt_web.js`
+(+ `topopt_web.wasm`), the Emscripten build of `apps/web/main.cpp` and the library. `page.js` keeps the DOM side
+(controls, status, the gizmo and footbridge handles drawn on a 2D overlay); device, solver, renderer and the frame
+scheduler are C++. URL parameters: `?n=`, `?scene=base|corners|deck|footbridge`, `?k=`, `?budget=`, `?maxpix=`,
+`?look=classic`, `?readback=1`, `?orbit=1`.
 
 ```sh
 cpp/tools/fetch_deps.sh emscripten
-source cpp/third_party/emsdk/emsdk_env.sh
-emcmake cmake -S cpp -B cpp/build/web -G Ninja -DCMAKE_BUILD_TYPE=Release -DTOPOPT_BUILD_TOOLS=OFF \
-    -DTOPOPT_EMDAWNWEBGPU_PORT=$PWD/cpp/third_party/emdawnwebgpu/emdawnwebgpu_pkg/emdawnwebgpu.port.py
-cmake --build cpp/build/web        # cpp/build/web/site/: 3d.html, page.js, topopt_web.js, topopt_web.wasm
+cpp/tools/build_web.sh             # builds in cpp/build/web, puts topopt_web.js and topopt_web.wasm into cpp/web/
+cpp/tools/build_web.sh --check     # fails if the two files in cpp/web/ are not what the sources produce
+python3 -m http.server 8080 --bind 127.0.0.1     # then open http://127.0.0.1:8080/3d.html
 ```
 
-`cpp/build/web/site/` is the complete page (serve it over http). `page.js` keeps the DOM side (controls, status,
-the gizmo overlay); device, solver, renderer and the frame scheduler are C++ (`apps/web/main.cpp`). URL parameters as
-before: `?n=`, `?scene=`, `?k=`, `?budget=`, `?maxpix=`, `?look=classic`, `?readback=1`, `?orbit=1`.
+The two built files (60 KB and 650 KB) are committed: the page is served by GitHub Pages straight from the
+repository, without a build step. **After changing C++ or WGSL, rerun `build_web.sh` and commit the result**,
+otherwise the page keeps running the old code. The build is reproducible here (same bytes from the same sources with
+the pinned emsdk).
 
 **No prebuilt Dawn for your platform?** Either point CMake at any Dawn install (`-DDawn_DIR=...`), or build it:
 
@@ -136,36 +193,71 @@ prebuilt releases at https://github.com/google/dawn/releases were used.)
 
 All WGSL lives in `shaders/` and is embedded by `cmake/embed_wgsl.cmake`. `src/wgsl.cpp` is a small preprocessor
 that specializes the files at run time: `#include "dir/file.wgsl"` (optionally with one `NAME=text` argument),
-`#if / #elif / #else / #endif` over defined names, and `${NAME}` substitution.
+`#if / #elif / #else / #endif` over flags (`==`, `!=`, `!`, `&&`, `||`), and `${NAME}` substitution.
 
-- `shaders/render/` was written by hand from `src/render3d_fast.js`: one file per shader, variants through `#if`.
-- `shaders/solver/` holds one file per kernel variant of the solver's (single) configuration, 51 in all. They were
-  produced from the JavaScript generators in `src/wgsl3d_fast.js` by `scratch/fable/cpp/solver_templates.mjs`, which
-  ran the JS solver over a sweep of grids, scenes and parameters, grouped the emitted shaders by structure and
-  replaced every number that varies (tile depths, per-level scales, elasticity constants) by a named parameter
-  that `src/solver.cpp` fills in. The files are plain WGSL with `${...}` placeholders and are meant to be edited
-  directly from now on; they still repeat shared code (the element kernel, the f16 helpers), which can be factored
-  into `#include`s. What is baked in rather than parameterized: the smoothing kernel of the design direction
-  (5 passes, weight 0.24) and the solver's structure (smoothing sweeps, which vectors are f16).
+- `shaders/render/`: one file per renderer shader, variants through `#if`.
+- `shaders/solver/`: one template per kernel family (37 files, e.g. `matres.wgsl` for the operator / residual
+  kernels, `bjac.wgsl` for the smoother, `vec.wgsl` for vector operations) plus shared code in `inc/` (the element
+  kernel, f16 packing, elasticity constants). A family's variants are selected by flags (`F16_X=1`, `MODE=...`), and
+  numbers that depend on the grid or the level (tile depths, scale slots, material constants) are `${...}`
+  parameters that `src/solver.cpp` fills in.
+- `shaders/solver/variants.txt` lists the flag combinations that were checked against the reference results (81).
+  `src/solver.cpp` refuses to build a pipeline for a combination that is not listed: when a change needs a new
+  one, read the expanded shader (`Solver::shaderSources()`), then add the line.
 
-## Checks against the JavaScript implementation
+What is baked into the shaders rather than parameterized: the smoothing kernel of the design direction (5 passes,
+weight 0.24) and the solver's structure (smoothing sweeps).
 
-While both implementations exist, these scripts (in `scratch/fable/cpp/`, run with Node from the repository root)
-compare them. They need the `ref` build, which uses the Dawn revision of the Node `webgpu` package:
+## Tests
 
 ```sh
 cpp/tools/fetch_deps.sh dawn-ref
 cmake -S cpp -B cpp/build/ref -G Ninja -DCMAKE_MAKE_PROGRAM=$PWD/cpp/third_party/tools/ninja \
       -DDawn_DIR=$PWD/cpp/third_party/dawn-v20260911.162847/lib64/cmake/Dawn && cmake --build cpp/build/ref
-export TOPOPT_BUILD=$PWD/cpp/build/ref/
-node scratch/fable/cpp/render_wgsl_compare.mjs      # renderer WGSL text, 8 configurations
-node scratch/fable/cpp/render_compare.mjs [--time]  # renderer pixels and view uniforms, 8 cases, 3 output paths
-node scratch/fable/cpp/solver_compare.mjs 32,64     # solver fields bit for bit + WGSL text (n = 128, 256 work too)
-node scratch/fable/cpp/solver_time.mjs 256 base     # GPU ms per update, C++ vs JS
-node scratch/fable/cpp/solver_templates.mjs --check # the solver templates still match the JS generators
-node scratch/fable/cpp/web_compare.mjs 64 100 base  # the two web pages in headless Chromium
+cpp/tests/check.sh                 # solver sessions and the recorder's frames against stored fingerprints
+node cpp/tests/page_check.mjs 64   # the web page in headless Chromium (needs `npm install` for playwright)
+cpp/build/native/apps/glfw/topopt_window --scene footbridge --n 64 --selftest    # the window (needs a display)
 ```
 
-Bit-for-bit agreement holds when both sides run on the same Dawn revision. A different Dawn compiles the same WGSL
-to slightly different machine code: results then agree to rounding (1 of 255 levels on about 0.1% of the pixels of
-the studio look; the objective to about 1e-6 relative after 300 updates of a converging run).
+`check.sh` runs the scripted sessions in `tests/cases/` (the four demo scenes at 64x32x32 for up to 300 updates, a
+load-pad drag, a spline drag and a clearance-box drag on the footbridge, regions next to a patch load, f16 and f32
+work vectors) and the recorder's 950 composited frames at 320x180, and compares hashes of the design, the scalar
+slots, the displacement and the frames with `tests/golden/`. The fingerprints are exact, so they only hold on the
+Dawn revision they were made with (the `ref` build above; `check.sh <build dir>` to use another directory) and
+were made on one GPU (NVIDIA, Vulkan). A different Dawn compiles the same WGSL to slightly different machine code:
+results then agree to rounding (1 of 255 levels on about 0.1% of the pixels of the studio look; the objective to
+about 1e-6 relative after 300 updates of a converging run). After an intended change of results,
+`check.sh --update` rewrites the fingerprints.
+
+`page_check.mjs` loads `3d.html` with `?readback=1`, goes through the scenes (switching between the footbridge and
+the others recreates the solver), drags the load gizmo, a spline handle and the clearance box with mouse events, and
+fails on console errors or implausible statistics. The window's `--selftest` does the same drags natively: it
+calls the handlers behind the mouse callbacks with a scripted cursor (the window system's input delivery itself is
+not covered).
+
+## History: the JavaScript implementation
+
+The library is a port of the JavaScript solver, renderer and page that this project started with
+(`src/topopt3d_fast.js`, `src/wgsl3d_fast.js`, `src/render3d_fast.js`, `src/footbridge.js`, `demo/main3d.js`; last
+present in commit 7a7f529). Before the JavaScript side was deleted, both were compared on the same Dawn revision:
+solver fields bit for bit (all four scenes with drags, at 64x32x32, 128x64x64 and 256x128x128), rendered images
+pixel for pixel, the recorder's frames, the two web pages in headless Chromium, and the time per update at
+512x256x256. The fingerprints in `tests/golden/` are those common results.
+
+`tools/migration/` keeps the scripts of that comparison. They extract the JavaScript from the git history into
+`cpp/build/js_7a7f529/` on first use and need the `ref` build and `npm install` (the Node `webgpu` package, playwright):
+
+```sh
+node cpp/tools/migration/solver_compare.mjs 32,64        # solver fields bit for bit + WGSL text; 128 works too
+node cpp/tools/migration/render_wgsl_compare.mjs         # renderer WGSL text, 74 variants
+node cpp/tools/migration/render_compare.mjs [--time]     # renderer pixels and view uniforms, 11 cases, 3 output paths
+node cpp/tools/migration/solver_time.mjs 256 base        # GPU ms per update at 512x256x256, C++ vs JS
+node cpp/tools/migration/web_compare.mjs 64 60 footbridge  # the two pages: n|default, frames, scene
+```
+
+`framehash.mjs` stands in for ffmpeg (`--ffmpeg cpp/tools/migration/framehash.mjs`, `FRAME_HASH_OUT=file`) and
+writes a SHA-256 per raw frame; with it the recorder's 950 frames were compared with those of the JavaScript
+recorder at 640x360 and 1920x1080. That recorder was a working script outside the repository, so this one
+comparison cannot be repeated from the git history.
+
+The scripts are not needed for work on the library and can be deleted once nobody wants to repeat the comparison.

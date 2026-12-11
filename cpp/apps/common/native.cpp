@@ -196,6 +196,13 @@ topopt::Stats readStats(const Gpu& gpu, topopt::Solver& solver) {
   return solver.stats();
 }
 
+uint64_t fnv1a(const void* data, size_t size) {
+  const uint8_t* p = static_cast<const uint8_t*>(data);
+  uint64_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < size; i++) { h ^= p[i]; h *= 1099511628211ull; }
+  return h;
+}
+
 std::vector<uint8_t> readFile(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
   if (!f) throw std::runtime_error("cannot open " + path);

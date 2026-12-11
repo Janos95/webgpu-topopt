@@ -1,7 +1,7 @@
 # Writes OUT, a C++ source with every .wgsl file under SHADER_DIR as a string (script mode: cmake -DSHADER_DIR=...
 # -DOUT=... -P embed_wgsl.cmake). The files are stored as raw string literals in chunks below the 16 kB limit that
 # some compilers put on one literal.
-file(GLOB_RECURSE files RELATIVE "${SHADER_DIR}" "${SHADER_DIR}/*.wgsl")
+file(GLOB_RECURSE files RELATIVE "${SHADER_DIR}" "${SHADER_DIR}/*.wgsl" "${SHADER_DIR}/*.txt")
 list(SORT files)
 set(body "")
 set(table "")

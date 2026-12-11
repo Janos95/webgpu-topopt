@@ -38,7 +38,7 @@ struct Args {
   if (msg) std::fprintf(stderr, "error: %s\n\n", msg);
   std::fprintf(stderr,
                "usage: topopt_headless [options]\n"
-               "  --scene base|corners|deck     demo scene (default base)\n"
+               "  --scene base|corners|deck|footbridge   demo scene (default base)\n"
                "  --n N                         grid 2N x N x N (default 128)   --grid NX,NY,NZ\n"
                "  --updates U                   optimizer updates to run (default 300)\n"
                "  --gamma G --volpenalty V --eps E --loadpad P   override the scene's parameters\n"
@@ -145,13 +145,16 @@ int main(int argc, char** argv) {
   if (!sc) usage("unknown scene");
   try {
     app::Gpu gpu = app::createGpu({.verbose = true});
-    topopt::SolverParams params;
-    params.gamma = a.gamma >= 0 ? a.gamma : sc->gamma;
-    params.loadPad = a.loadPad >= 0 ? a.loadPad : sc->loadPad;
+    topopt::SolverParams params = app::solverParams(*sc);
+    if (a.gamma >= 0) params.gamma = a.gamma;
+    if (a.loadPad >= 0) params.loadPad = a.loadPad;
     if (a.volPenalty >= 0) params.volPenalty = a.volPenalty;
     if (a.eps >= 0) params.eps = a.eps;
     topopt::Solver solver(gpu.device, a.grid, params);
     solver.setScene(sc->supports);
+    app::FootbridgeState fb;  // the footbridge scene: deck along a spline, distributed load, clearance box
+    if (sc->footbridge) { fb.cfg = app::defaultFootbridgeConfig(a.grid.lx(), a.grid.lz()); fb.rebuild(a.grid.ny); }
+    const topopt::ViewExtras extras = sc->footbridge ? fb.viewExtras(false) : topopt::ViewExtras{};
 
     const bool wantImage = !a.png.empty() || !a.video.empty() || a.profile;
     topopt::RendererOptions ro;
@@ -169,8 +172,7 @@ int main(int argc, char** argv) {
       target = gpu.device.CreateTexture(&td);
       targetView = target.CreateView();
     }
-    topopt::Camera cam;
-    cam.az = 0.75; cam.el = sc->camEl; cam.dist = sc->camDist; cam.fov = 32;
+    const topopt::Camera cam = sc->cam;
     app::GpuTimer timer(gpu, 1);
     if ((a.bench || a.realtime) && !timer.available()) throw std::runtime_error("this device has no timestamp queries (needed for --bench / --realtime)");
 
@@ -190,17 +192,18 @@ int main(int argc, char** argv) {
       return c;
     };
     auto runSession = [&](bool render, const std::function<void(int, double)>& afterFrame) {
-      solver.setLoad(sc->load);
+      if (sc->footbridge) solver.setPrimitives(fb.prims, {.ribbonLoad = true, .totalF = fb.cfg.totalF});
+      else solver.setLoad(sc->load);
       solver.init();
       app::runUntilReady(gpu, solver);
       for (int u = 0; u < a.updates; u++) {
         const topopt::Load ld = loadAt(u);
-        if (a.dragFrom >= 0 && u >= a.dragFrom && u <= a.dragTo) solver.setLoad(ld);
+        if (!sc->footbridge && a.dragFrom >= 0 && u >= a.dragFrom && u <= a.dragTo) solver.setLoad(ld);
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
         timer.begin(enc);
         solver.encodeStep(enc);
         if (render) {
-          renderer->setView(camAt(u), ld, sc->supports);
+          renderer->setView(camAt(u), ld, sc->supports, extras);
           renderer->encodeTo(enc, targetView, wgpu::TextureFormat::RGBA8Unorm);
         }
         timer.end(enc);
@@ -277,7 +280,7 @@ int main(int argc, char** argv) {
       for (int rep = 0; rep < 12; rep++) {
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
         solver.encodeStep(enc, prof.hook());
-        renderer->setView(cam, loadAt(a.updates), sc->supports);
+        renderer->setView(cam, loadAt(a.updates), sc->supports, extras);
         renderer->encodeTo(enc, targetView, wgpu::TextureFormat::RGBA8Unorm, true, prof.hook());
         for (const auto& [name, ms] : prof.finish(enc)) {
           if (!best.count(name)) { best[name] = ms; order.push_back(name); } else best[name] = std::min(best[name], ms);
@@ -289,7 +292,7 @@ int main(int argc, char** argv) {
     }
     if (!a.png.empty()) {
       wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
-      renderer->setView(camAt(a.updates), loadAt(a.updates), sc->supports);
+      renderer->setView(camAt(a.updates), loadAt(a.updates), sc->supports, extras);
       renderer->encodeTo(enc, targetView, wgpu::TextureFormat::RGBA8Unorm);
       submit(gpu, enc);
       const auto px = gpu.readTexture(target, a.width, a.height);
