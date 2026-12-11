@@ -34,5 +34,6 @@ fn main(@builtin(local_invocation_index) lid: u32) {
   if (lid == 255u) {
     put(0u, off); put(1u, T.ntx); put(2u, T.nty); put(3u, T.ntz);
     COUNTS[T.slot] = off;
+    COUNTS[9] = 0u;  // a new active set: the gradient pass runs every workgroup once (gradbx.wgsl)
   }
 }

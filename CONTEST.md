@@ -114,6 +114,14 @@ scheme with the entry's dispatches, to separate A from B (table under "Measureme
    (`tileflag`) and the one-workgroup kernel only counts and lists them (`tilelist`). The same lists; traces and
    designs unchanged.
 
+13. **The gradient pass is limited like the smoothing passes of point 10** (added at 18:00 UTC). It also produces
+   the objective's volume and perimeter sums, one partial sum per workgroup. A workgroup without an active design
+   tile within reach now keeps its partial sum from the last time it ran (the sums get a buffer of their own), which
+   is still right as long as the design has changed only on the tiles of the same active set since. So the update
+   after a rebuild of the active set or after a design step on the whole grid runs every workgroup, and the following
+   ones leave the far ones out (a flag that the update program keeps on the GPU). The sums, and so the J column, are
+   the same to the last digit.
+
 One adjustment of the coarse grid's regions, for equivalence of the designs (`coarseVoidStrip`, demos: 4): on the
 coarse grid the void kept above a ribbon reaches at least four coarse cells beyond the ribbon's edges. Without it the
 half-resolution grid grows an arch beside and above the footbridge deck when the clearance box is pushed under it (the

@@ -50,6 +50,7 @@ constexpr uint32_t IND_HIER = 12;
 // step depends on their output (shaders/solver/blurmask.wgsl)
 constexpr int BLUR_AXIS[5] = {1, 2, 0, 1, 2};
 constexpr uint32_t BLUR_MARGIN[5][3] = {{6, 6, 11}, {6, 6, 6}, {1, 6, 6}, {1, 1, 6}, {1, 1, 1}};
+constexpr uint32_t GRAD_MARGIN[3] = {6, 11, 11};  // the same for the gradient pass with its smoothing along x
 // the parts of the first state step that both grids' variants share (off in an update that skips the state step), and
 // what such an update runs instead
 constexpr uint32_t IND_STATE1 = 10, IND_SKIP = 11;
@@ -273,6 +274,9 @@ struct Solver::Impl {
   // sparseBlurMask: for the smoothing passes 2 .. 6, one word per workgroup of the pass (1: no active design tile
   // within the pass's margin, see blurmask.wgsl) and the uniform of the kernel that fills it
   wgpu::Buffer blurSkip[5], blurSkipU[5];
+  // the same for the gradient pass (which is also the first smoothing pass), and the sums of its workgroups: these
+  // must outlive the update, since a workgroup that is left out keeps its sums (shaders/solver/gradbx.wgsl)
+  wgpu::Buffer gradSkip, gradSkipU, PART_GRAD;
   wgpu::Buffer brickU, Mb, Db, DUb, Dlast, MASKS, COUNTS, PART_STATS;
   // sparseCoarseMasks: the active-node masks of the coarse levels 1 .. n (index = level) and their small uniforms;
   // buildActive: the ops being built bind them instead of the levels' own masks
@@ -990,6 +994,13 @@ struct Solver::Impl {
                                 BLUR_MARGIN[i][2], 16, 16, std::min(lv.bz, 16u), 0, lv.nex, lv.ney, lv.nez, 0};
         queue.WriteBuffer(blurSkipU[i], 0, u, sizeof u);
       }
+      const auto gg = gradGroups();
+      gradSkip = buf(uint64_t(gg[0]) * gg[1] * gg[2] * 4);
+      PART_GRAD = buf(uint64_t(gg[0]) * gg[1] * gg[2] * 16);
+      gradSkipU = uniform(80);
+      const uint32_t gu[20] = {gg[0], gg[1], gg[2], GRAD_MARGIN[0], 256, 1, std::min(lv.bz, 16u), GRAD_MARGIN[1], tDesign.ntx, tDesign.nty, tDesign.ntz,
+                               GRAD_MARGIN[2], 16, 16, std::min(lv.bz, 16u), 0, lv.nex, lv.ney, lv.nez, 0};
+      queue.WriteBuffer(gradSkipU, 0, gu, sizeof gu);
     }
     writeBrickUniform();
     sparseReady = true;
@@ -1021,6 +1032,12 @@ struct Solver::Impl {
       const uint64_t nwg = std::max<uint64_t>(1, (uint64_t(gr[0]) * gr[1] * gr[2] + 255) / 256);
       const uint32_t mx = uint32_t(std::min<uint64_t>(nwg, 32768));
       out.push_back(named(opOf(pipe("blurmask", 0), {}, blurSkipU[i], {{1, tDesign.flags}, {2, blurSkip[i]}}, mx, ceilDiv(nwg, mx), 1), "blurmask @L0"));
+    }
+    if (gradSkip) {
+      const auto gg = gradGroups();
+      const uint64_t nwg = std::max<uint64_t>(1, (uint64_t(gg[0]) * gg[1] * gg[2] + 255) / 256);
+      const uint32_t mx = uint32_t(std::min<uint64_t>(nwg, 32768));
+      out.push_back(named(opOf(pipe("blurmask", 0), {}, gradSkipU, {{1, tDesign.flags}, {2, gradSkip}}, mx, ceilDiv(nwg, mx), 1), "blurmask @L0"));
     }
     return out;
   }
@@ -1131,8 +1148,9 @@ struct Solver::Impl {
     return op3D("resrest", lf, flags, words, binds, ceilDiv(c.nnx, 7), ceilDiv(c.nny, 7), ceilDiv(c.nnz, fl.bzC), extra);
   }
 
-  Op opReduceFinalFast(uint64_t nparts, std::array<int, 4> slots) {
-    return op3D("redfin", 0, {}, {U(double(nparts)), I(slots[0]), I(slots[1]), I(slots[2]), I(slots[3]), U(0), U(0), U(0)}, {{1, PART_BIG}, {2, S}}, 1, 1, 1);
+  Op opReduceFinalFast(uint64_t nparts, std::array<int, 4> slots, const wgpu::Buffer& parts = nullptr) {
+    return op3D("redfin", 0, {}, {U(double(nparts)), I(slots[0]), I(slots[1]), I(slots[2]), I(slots[3]), U(0), U(0), U(0)},
+                {{1, parts ? parts : PART_BIG}, {2, S}}, 1, 1, 1);
   }
   // the f16 scales live in the scalar slots; `mode` selects which ones the kernel copies
   void commitScales(Ops& out, uint32_t mode) { if (K()) out.push_back(op3D("commitsc", 0, {}, {U(mode), U(0), U(0), U(0)}, {{1, S}}, 1, 1, 1)); }
@@ -1329,6 +1347,11 @@ struct Solver::Impl {
     if (axis == 1) return {ceilDiv(lv.nex, 32), ceilDiv(lv.ney, 64), lv.nez >> 1};
     return {ceilDiv(lv.nex, 32), lv.ney, ceilDiv(lv.nez, 64)};
   }
+  // workgroups of the gradient pass: 256 cells along x, one along y, a design tile's depth along z
+  std::array<uint32_t, 3> gradGroups() const {
+    const Level& lv = levels[0];
+    return {ceilDiv(lv.nex, 256), lv.ney, ceilDiv(lv.nez, std::min(lv.bz, 16u))};
+  }
   static std::array<uint32_t, 3> blurCells(int axis) {
     if (axis == 0) return {256, 1, 2};
     if (axis == 1) return {32, 64, 2};
@@ -1342,14 +1365,18 @@ struct Solver::Impl {
   }
 
   // OUT = objective gradient, smoothed along x; also the objective's volume and perimeter sums
-  void opGradBlurX(Ops& out, const wgpu::Buffer& OUT) {
-    const Level& lv = levels[0];
+  // tiled (sparse solver with sparseBlurMask): in updates whose design step runs on the active design tiles, the
+  // workgroups without such a tile within reach are left out and keep their sums (shaders/solver/gradbx.wgsl)
+  void opGradBlurX(Ops& out, const wgpu::Buffer& OUT, bool tiled = false) {
     const int mode = maskMode();
-    const uint32_t gx = ceilDiv(lv.nex, 256), gy = lv.ney, gz = ceilDiv(lv.nez, std::min(lv.bz, 16u));
-    Binds binds{{1, phi}, {2, AE}, {3, OUT}, {5, PART_BIG}}, extra;
+    const auto gg = gradGroups();
+    Binds binds{{1, phi}, {2, AE}, {3, OUT}, {5, tiled ? PART_GRAD : PART_BIG}}, extra;
     bindMask(mode, binds, extra);
-    out.push_back(op3D("gradbx", 0, {{"MASK", std::to_string(mode)}}, dpWords(), binds, gx, gy, gz, extra));
-    out.push_back(opReduceFinalFast(uint64_t(gx) * gy * gz, {int(SL_STATS) + 3, int(SL_STATS) + 4, int(SL_STATS) + 5, int(SL_STATS) + 6}));
+    Flags flags{{"MASK", std::to_string(mode)}};
+    if (tiled) { flags.emplace_back("TMASK", "1"); binds.emplace_back(9, gradSkip); binds.emplace_back(10, S); binds.emplace_back(11, COUNTS); }
+    out.push_back(op3D("gradbx", 0, flags, dpWords(), binds, gg[0], gg[1], gg[2], extra));
+    out.push_back(opReduceFinalFast(uint64_t(gg[0]) * gg[1] * gg[2], {int(SL_STATS) + 3, int(SL_STATS) + 4, int(SL_STATS) + 5, int(SL_STATS) + 6},
+                                    tiled ? PART_GRAD : PART_BIG));
   }
   // one pass of the wide separable smoothing along `axis`; fuseScale: also apply the trust-region scaling;
   // applyMask: zero the direction in masked cells
@@ -1891,7 +1918,7 @@ struct Solver::Impl {
     {
       const uint32_t sb = SL_MM;
       Ops d;
-      opGradBlurX(d, dX);
+      opGradBlurX(d, dX, sp && bool(gradSkip));
       if (!sp) {
         for (const Op& op : blurOps(false)) d.push_back(op);
         opMmEvalSelect(d, dY, sb);
@@ -1905,6 +1932,12 @@ struct Solver::Impl {
         // need them).
         for (const Op& op : d) pr.design.push_back(wrapInd(op, IND_DESIGN));
         for (const Op& op : blurOps(bool(blurSkip[0]))) pr.design.push_back(wrapInd(op, IND_DESIGN));
+        if (gradSkip) {
+          // COUNTS[9]: the gradient pass may leave workgroups out in the next update (their sums hold) after a design
+          // step on the tiles, not after one on the whole grid; a rebuild of the active set clears it (tilelist.wgsl)
+          pr.design.push_back(wrapInd(op3D("setu", 0, {}, {U(9), U(1), U(0), U(0)}, {{1, COUNTS}}, 1, 1, 1), IND_STEP_SPARSE));
+          pr.design.push_back(wrapInd(op3D("setu", 0, {}, {U(9), U(0), U(0), U(0)}, {{1, COUNTS}}, 1, 1, 1), IND_STEP_DENSE));
+        }
         Ops ev, evS, fin;
         opMmEvalSelect(ev, dY, sb, false, 1);
         opMmEvalSelect(evS, dY, sb, true, 1);

@@ -34,6 +34,9 @@ finload
 gradbx MASK=0
 gradbx MASK=1
 gradbx MASK=2
+gradbx MASK=0 TMASK=1
+gradbx MASK=1 TMASK=1
+gradbx MASK=2 TMASK=1
 interpE16
 jac0 F16_B=0 F16_Y=0
 jac0 F16_B=0 F16_Y=1
@@ -131,3 +134,4 @@ upphi MODE=sharp
 upphi MODE=sharpv
 vscale
 blurmask
+setu

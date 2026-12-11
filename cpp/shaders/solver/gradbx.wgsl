@@ -10,6 +10,16 @@ struct U { nex: u32, ney: u32, nez: u32, n: u32,
 @group(0) @binding(2) var<storage, read> AE: array<u32>;
 @group(0) @binding(3) var<storage, read_write> OUT: array<u32>;
 @group(0) @binding(5) var<storage, read_write> PART: array<vec4f>;
+#if TMASK
+// SKIP (blurmask.wgsl): 1 = no active design tile within reach of this workgroup's cells. In an update whose design
+// step runs on the active tiles (SW[210]) such a workgroup does nothing, provided its sums in PART still hold
+// (CN[9]): they do while the design has changed only on the tiles of this active set since the workgroup last ran.
+// The update program sets CN[9] after a design step on the tiles and clears it after one on the whole grid and
+// whenever the active set is rebuilt, so that the update after any of these runs every workgroup once.
+@group(0) @binding(9) var<storage, read> SKIP: array<u32>;
+@group(0) @binding(10) var<storage, read> SW: array<f32>;
+@group(0) @binding(11) var<storage, read> CN: array<u32>;
+#endif
 #if MASK == 1
 struct PadU { x0: u32, x1: u32, y0: u32, y1: u32, z0: u32, z1: u32, en: u32, p0: u32 };
 @group(0) @binding(8) var<uniform> PAD: PadU;
@@ -87,6 +97,9 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
   let bx = wid.x * 256u;
   let ey = wid.y;
   if (ey >= P.ney || bx >= P.nex) { return; }
+#if TMASK
+  if (SW[210u] > 0.5 && CN[9] != 0u && SKIP[(wid.z * P.ney + wid.y) * ((P.nex + 255u) / 256u) + wid.x] != 0u) { return; }
+#endif
   let tileW = min(256u, P.nex - bx);
   let bz0 = wid.z * ${BZ_DESIGN_U};
   let bz1 = min(bz0 + ${BZ_DESIGN_U}, P.nez);
