@@ -113,7 +113,7 @@ int main(int argc, char** argv) {
     else if (k == "--window") a.window = std::max(1, std::atoi(next()));
     else if (k == "--dump-phi") a.dumpPhi = next();
     else if (k == "--png") a.png = next();
-    else { std::fprintf(stderr, "usage: topopt_solver_trace [--scene S] [--n N] [--updates U] [--runs R] [--out FILE.tsv] [--drag U0:U1:CY] [--no-script] [--gate G] [--f16 0|1] [--k K] [--dump-phi FILE] [--png FILE]\n"); return 2; }
+    else { std::fprintf(stderr, "usage: topopt_solver_trace [--scene S] [--n N] [--updates U] [--runs R] [--out FILE.tsv] [--drag U0:U1:CY] [--no-script] [--gate G] [--f16 0|1] [--k K] [--window W] [--settle N] [--dump-phi FILE] [--png FILE]\n       [--sparse 0|1] [--coarse-start N] [--rings R] [--period P] [--void-tol T] [--calm C] [--baseline] [--set name=value] [--freeze-at U]\n"); return 2; }
   }
   const app::Scene* sc = app::findScene(a.scene);
   if (!sc) { std::fprintf(stderr, "unknown scene\n"); return 2; }

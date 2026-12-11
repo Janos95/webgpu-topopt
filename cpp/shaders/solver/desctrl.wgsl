@@ -47,6 +47,7 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     // residual says, p.Kp > rebuildRatio * r.z: then the design has moved close to the edge of the active set, where
     // the nodes are held, and the multigrid correction (which knows nothing of that edge) overshoots there. This
     // rebuild does not wait for a design step; the direction then starts afresh (its values on new tiles are old).
+    // S[216] counts these rebuilds.
     if (P.rebuildRatio > 0.0 && S[210u] > 0.5 && S[212u] < 0.5 && S[P.pqSlot] > P.rebuildRatio * S[P.gslot]) {
       rebuild = true;
       S[216u] += 1.0;
