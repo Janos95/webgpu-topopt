@@ -55,7 +55,11 @@ inline const Scene* findScene(const std::string& key) {
 // Solver options that the demos share; a frontend sets them (command line, URL) before it creates a solver.
 struct DemoOptions {
   bool sparse = true;     // sparse updates while the state is calm (SolverParams::sparse)
-  int coarseStart = 100;  // updates of the opening that run at half the resolution (SolverParams::coarseStart)
+  int coarseStart = 200;  // updates of the opening that run at half the resolution (SolverParams::coarseStart)
+  int coarseStart2 = 0;   // of those, at a quarter of the resolution (SolverParams::coarseStart2)
+  int coarseOnMove = 60;  // updates at half the resolution after a move of the load or the regions (SolverParams::coarseOnMove)
+  int takeoverSharpen = 1;  // the full grid's start design: interfaces narrowed to its width (SolverParams::takeoverSharpen)
+  int sparsePeriod = 8, sparseRebuild = 1;  // SolverParams::sparsePeriod, sparseRebuild
   // The design moves while the relative energy error of the state is below this (SolverParams::gateEnergy). The
   // library's default is 1e-3; the demos take 1e-2: fewer updates in which the design waits for the state after a
   // step or a move of the load, and the designs it settles into are equivalent.
@@ -68,6 +72,9 @@ inline DemoOptions& demoOptions() { static DemoOptions o; return o; }
 inline topopt::SolverParams solverParams(const Scene& sc, topopt::SolverParams p = {}) {
   p.gamma = sc.gamma; p.volPenalty = sc.volPenalty; p.loadPad = sc.loadPad; p.f16Krylov = !sc.footbridge;
   p.sparse = demoOptions().sparse; p.coarseStart = demoOptions().coarseStart;
+  p.coarseStart2 = demoOptions().coarseStart2; p.coarseOnMove = demoOptions().coarseOnMove;
+  p.takeoverSharpen = demoOptions().takeoverSharpen;
+  p.sparsePeriod = demoOptions().sparsePeriod; p.sparseRebuild = demoOptions().sparseRebuild;
   p.gateEnergy = demoOptions().gateEnergy;
   return p;
 }

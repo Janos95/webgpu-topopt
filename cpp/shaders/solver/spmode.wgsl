@@ -7,7 +7,7 @@
 struct ModeU {
   nSlots: u32, gslot: u32, ffslot: u32, gmax: f32,
   period: u32, nodeTiles: u32, maxFrac: f32, voidTol: f32,
-  sPrevOpen: u32, calm: f32, p1: u32, p2: u32,
+  sPrevOpen: u32, calm: f32, rebuild: u32, p2: u32,
 };
 @group(0) @binding(0) var<uniform> P: ModeU;
 @group(0) @binding(1) var<storage, read_write> S: array<f32>;
@@ -32,10 +32,16 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     let lastOpen = S[161u] < 0.5;
     // and a calm state: the energy error of the last update well inside the gate. Outside the active set the
     // displacement is frozen between dense updates, which is harmless only while the state hardly changes.
-    let calm = S[P.gslot] <= P.calm * P.gmax * S[P.ffslot];
-    let sparse = eligible && synced && voidOk && lastOpen && calm && (since + 1.0 < f32(P.period));
+    var calm = S[P.gslot] <= P.calm * P.gmax * S[P.ffslot];
+    // Grace after a takeover from the coarse grid (S[208] counts the updates left): the displacement of the void was
+    // just solved there, so the fine grid's first updates work on the active tiles although its state is not calm
+    // yet (what is wrong is local to the material: the interpolation of the displacement and the sharper design).
+    let grace = S[208u] > 0.5;
+    if (grace) { S[208u] -= 1.0; }
+    let sparse = eligible && synced && voidOk && (grace || (lastOpen && calm)) && (since + 1.0 < f32(P.period));
+    calm = calm || grace;
     // (the copy costs a pass over the displacement: only when the next update could be sparse)
-    let wantSync = eligible && voidOk && lastOpen && calm;
+    let wantSync = eligible && voidOk && (grace || lastOpen) && calm;
     if (!sparse) { S[207u] = select(0.0, 1.0, wantSync); }
     let wasSparse = S[200u] > 0.5;
     S[200u] = select(0.0, 1.0, sparse);
@@ -48,9 +54,12 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     if (wasSparse != sparse) { S[P.sPrevOpen] = 1.0; }  // the search direction of the other mode is not carried over
     var m = select(1u << 3u, 1u << 4u, sparse);
     if (!sparse && wantSync) { m |= 1u << 5u; }
-    // The active set is rebuilt after this update's design step when it is in use or about to be, and while the grid
-    // is still dense (to notice when the void has formed); not while the state is being re-converged.
-    S[211u] = select(0.0, 1.0, !eligible || sparse || wantSync);
+    // The active set is rebuilt after this update's design step while the grid is still dense (to notice when the
+    // void has formed), before a series of sparse updates, and after every `rebuild`-th sparse update of a series
+    // (the set reaches two bricks beyond the material, and the design moves by a fraction of a cell per update);
+    // not while the state is being re-converged.
+    let due = (u32(since) % P.rebuild) == P.rebuild - 1u;
+    S[211u] = select(0.0, 1.0, !eligible || (!sparse && wantSync) || (sparse && due));
     wMask = m;
   }
   workgroupBarrier();

@@ -74,6 +74,7 @@ int main(int argc, char** argv) {
         else if (k == "sparseCalm") params.sparseCalm = v;
         else if (k == "coarseStart") params.coarseStart = int(v);
         else if (k == "gateEnergy") params.gateEnergy = v;
+        else if (k == "innerSteps") params.innerSteps = int(v);
         else throw std::runtime_error("unknown param " + k);
         if (solver) solver->setParams(params);
       } else if (cmd == "support") {

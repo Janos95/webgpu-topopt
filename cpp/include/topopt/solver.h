@@ -67,11 +67,33 @@ struct SolverParams {
   double sparseVoidTol = 0.1;
   double sparseCalm = 0.25;  // sparse updates only while the state's energy error is below this times the gate's tolerance
   double sparsePhiTol = 1e-3;
+  int sparseRebuild = 1;     // the active set is rebuilt after every sparseRebuild-th sparse update of a series
+  int sparseGrace = 0;       // after a takeover from the coarse grid: this many updates are sparse although the state is not calm
   // Coarse-to-fine start: the first coarseStart updates after init() run on a grid of half the resolution (an eighth
   // of the cells, so they cost about a sixth); phi() shows that design, every coarse cell as eight cells. Then the
   // design and the displacement are interpolated to this grid and the updates continue here. 0: off. Needs grid
   // sizes divisible by 8 (by 32 in x with prescribed regions); otherwise the start is the ordinary one.
   int coarseStart = 0;
+  // Of those, the first coarseStart2 run on a grid of a quarter of the resolution (the half-resolution grid's own
+  // coarse-to-fine start; needs sizes divisible by 16, by 64 in x with prescribed regions).
+  int coarseStart2 = 0;
+  // Coarse grid on a move of the controls. A setLoad / setPrimitives while the full grid runs hands the current
+  // design (averaged over 2x2x2 cells) and displacement to the half-resolution grid, which runs the updates until
+  // coarseOnMove updates have passed without a further move; then the full grid takes over as after the opening.
+  // phi() shows the coarse design meanwhile. 0: off. Needs the same grid sizes as coarseStart.
+  int coarseOnMove = 0;
+  // How the full grid's start design is made from the coarse one at a takeover: 0 trilinear interpolation, 1 the
+  // same with every interface narrowed to this grid's width at its place, 2 narrowed so that the integral of phi^2
+  // across it (the material and stiffness of the member) is kept. See shaders/solver/upphi.wgsl.
+  int takeoverSharpen = 0;
+  // Strong state step. When the gate is closed after the first state step of an update, the second step of that
+  // update solves multigrid level 1 with innerSteps conjugate-gradient iterations (each preconditioned by the V-cycle
+  // from level 1 down) instead of visiting it once: a two-grid cycle with a nearly exact coarse solve, which takes
+  // several times fewer steps on states that the plain V-cycle converges slowly (thin plates over void, a design
+  // step that changed the stiffness of a weakly supported structure). 0: off (the second step is a V-cycle step).
+  // With it the coarse multigrid levels hold f32 vectors (the inner iteration needs their precision). Fixed at
+  // construction.
+  int innerSteps = 0;
 };
 
 // A prescribed region of the design, in domain units (height 1). Solid regions are held at phi = 1, void regions at
@@ -122,7 +144,8 @@ class Solver {
   Grid grid() const;
   const SolverParams& params() const;
 
-  // Changes parameters between updates (everything except nu, e0 and f16Krylov, which are fixed at construction).
+  // Changes parameters between updates (everything except nu, e0, f16Krylov and innerSteps, which are fixed at
+  // construction).
   // Takes effect with the next encodeStep; the design is kept.
   void setParams(const SolverParams& params);
 
@@ -152,6 +175,11 @@ class Solver {
   // between two encodeStep calls on the same encoder: their uniform writes take effect immediately.
   void encodeStep(const wgpu::CommandEncoder& encoder, const PassTimestamps& ts = nullptr);
   uint64_t iteration() const;  // updates encoded since init
+  // true while the updates run on a coarser grid (coarseStart, coarseOnMove): stats() and phi() are that grid's then
+  bool onCoarseGrid() const;
+  // the solver whose grid is running: this one, or (recursively) its coarse grid's. For tools that read that grid's
+  // scalar slots and reference compliance directly.
+  const Solver& activeSolver() const;
   // Records what a moved load pad or changed regions need (one pass named "ctrl") if anything is pending. encodeStep
   // does this by itself; call it separately only to time it apart from the update.
   void encodeControls(const wgpu::CommandEncoder& encoder, const PassTimestamps& ts = nullptr);

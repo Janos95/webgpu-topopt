@@ -26,7 +26,7 @@ EM_JS(void, tp_present_pixels, (const uint8_t* px, int w, int h), {
 
 namespace {
 
-struct TsRead { wgpu::Buffer buf; std::shared_ptr<int> state = std::make_shared<int>(0); uint32_t k = 0; };  // 0 free, 1 mapping, 2 mapped
+struct TsRead { wgpu::Buffer buf; std::shared_ptr<int> state = std::make_shared<int>(0); uint32_t k = 0; int grid = 0; };  // 0 free, 1 mapping, 2 mapped
 
 struct WebApp {
   wgpu::Instance instance;
@@ -48,6 +48,9 @@ struct WebApp {
   std::optional<app::FootbridgeState> fb;
   // scheduler: updates per frame from the GPU time of the previous frames (see page notes in 3d.html)
   double manualK = -1, targetMs = 14, budget = 14, maxpix = 1.0e6, kf = 1, acc = 0, cEst = -1, rEst = -1;
+  // the cost of an update on the full grid [0] and on the coarse grid [1] (the opening, after a move of the controls)
+  double cGrid[2] = {-1, -1};
+  bool coarseNow = false;
   int inflight = 0;
   uint64_t updates = 0, updCount = 0, frames = 0, rafCount = 0, encoded = 0;
   double fpsT0 = 0, fps = 0, updRate = 0, rafRate = 60, startT = 0;
@@ -168,13 +171,26 @@ void startScene(const app::Scene* sc) {
 }
 
 // ms: GPU time of a frame that ran k updates and rendered
-void adaptUpdates(double ms, uint32_t k) {
+// updates per frame for the grid that runs now, from what an update on it cost in earlier frames (the two grids
+// differ by a factor of about six; while one of them has not been measured, the other one's cost stands in)
+void chooseK() {
+  WebApp& a = *A;
+  if (a.manualK > 0) return;
+  double c = a.cGrid[a.coarseNow ? 1 : 0];
+  if (c < 0) { const double o = a.cGrid[a.coarseNow ? 0 : 1]; if (o > 0) c = a.coarseNow ? o / 6 : o * 6; }
+  if (c < 0) return;
+  a.cEst = c;
+  a.kf = std::min(16.0, std::max(1.0, (a.budget - (a.rEst < 0 ? 1 : a.rEst)) / c));
+}
+void adaptUpdates(double ms, uint32_t k, int grid) {
   WebApp& a = *A;
   if (!(ms > 0) || ms > 500) return;
   if (k == 0) { a.rEst = a.rEst < 0 ? ms : 0.9 * a.rEst + 0.1 * ms; return; }
+  if (grid < 0) return;  // a frame in which the grid changed
   const double c = std::max(0.1, (ms - (a.rEst < 0 ? 1 : a.rEst)) / k);
-  a.cEst = a.cEst < 0 ? c : 0.9 * a.cEst + 0.1 * c;
-  if (a.manualK <= 0) a.kf = std::min(16.0, std::max(1.0, (a.budget - (a.rEst < 0 ? 1 : a.rEst)) / a.cEst));
+  double& e = a.cGrid[grid];
+  e = e < 0 ? c : 0.8 * e + 0.2 * c;
+  chooseK();
 }
 
 void frame(double now) {
@@ -189,7 +205,7 @@ void frame(double now) {
     const double ms = p ? double(p[3] - p[0]) / 1e6 : 0;
     t.buf.Unmap();
     *t.state = 0;
-    adaptUpdates(ms, t.k);
+    adaptUpdates(ms, t.k, t.grid);
   }
   if (a.busy && a.solver->ready() && a.renderer) {  // scene set up: the first update runs with the next frame
     a.busy = false;
@@ -204,6 +220,7 @@ void frame(double now) {
   const bool hasPendingFB = a.fb && a.pendingFB;
   if (!a.running && !a.viewDirty && !hasPendingFB) return;
   uint32_t kUsed = 0;
+  if (a.solver->onCoarseGrid() != a.coarseNow) { a.coarseNow = !a.coarseNow; a.acc = 0; chooseK(); }
   if (a.running) { a.acc += a.kf; kUsed = uint32_t(std::floor(a.acc)); a.acc -= kUsed; }
   wgpu::CommandEncoder enc = a.device.CreateCommandEncoder();
   TsRead* ts = nullptr;
@@ -221,7 +238,12 @@ void frame(double now) {
     a.solver->encodeControls(enc);
     a.pendingFB = false; a.viewDirty = true; a.needVolume = true;
   }
-  for (uint32_t k = 0; k < kUsed; k++) a.solver->encodeStep(enc);
+  // (a frame's updates end where the grid changes: the next frame's count is the other grid's)
+  int frameGrid = a.coarseNow ? 1 : 0;
+  for (uint32_t k = 0; k < kUsed; k++) {
+    a.solver->encodeStep(enc);
+    if (a.solver->onCoarseGrid() != a.coarseNow) { frameGrid = k == 0 ? (a.coarseNow ? 0 : 1) : -1; kUsed = k + 1; break; }
+  }
   a.encoded += kUsed;
   a.renderer->setView(a.cam, a.load, a.scene->supports, a.fb ? a.fb->viewExtras(a.fbHighlight) : topopt::ViewExtras{});
   // the volume (display bytes, gradient, bricks, pyramid) is rebuilt only when phi changed; camera-only frames just march
@@ -265,14 +287,14 @@ void frame(double now) {
   }
   a.inflight++;
   const bool wallTime = !a.timestamps && a.running;
-  a.device.GetQueue().OnSubmittedWorkDone(wgpu::CallbackMode::AllowSpontaneous, [kUsed, tSubmit, wallTime](wgpu::QueueWorkDoneStatus, wgpu::StringView) {
+  a.device.GetQueue().OnSubmittedWorkDone(wgpu::CallbackMode::AllowSpontaneous, [kUsed, tSubmit, wallTime, frameGrid](wgpu::QueueWorkDoneStatus, wgpu::StringView) {
     if (!A) return;
     A->inflight--;
     A->frames++; A->updates += kUsed; A->updCount += kUsed;
-    if (wallTime) adaptUpdates(emscripten_get_now() - tSubmit, kUsed);
+    if (wallTime) adaptUpdates(emscripten_get_now() - tSubmit, kUsed, frameGrid);
   });
   if (ts) {
-    ts->k = kUsed;
+    ts->k = kUsed; ts->grid = frameGrid;
     *ts->state = 1;
     std::shared_ptr<int> st = ts->state;
     ts->buf.MapAsync(wgpu::MapMode::Read, 0, 32, wgpu::CallbackMode::AllowSpontaneous,
@@ -294,10 +316,12 @@ void frame(double now) {
 extern "C" {
 
 // ny: grid 2ny x ny x ny. readback: draw through a 2D canvas (headless browsers without a GPU swap chain).
-// solver options of the page (?sparse=, ?coarse=, ?gate=); call before tp_init. gateEnergy <= 0: the demos' default.
-EMSCRIPTEN_KEEPALIVE void tp_set_options(int sparse, int coarseStart, double gateEnergy) {
+// solver options of the page (?sparse=, ?coarse=, ?move=, ?gate=); call before tp_init. A negative count or a
+// gateEnergy <= 0 leaves the demos' default.
+EMSCRIPTEN_KEEPALIVE void tp_set_options(int sparse, int coarseStart, double gateEnergy, int coarseOnMove) {
   app::demoOptions().sparse = sparse != 0;
-  app::demoOptions().coarseStart = coarseStart;
+  if (coarseStart >= 0) { app::demoOptions().coarseStart = coarseStart; app::demoOptions().coarseStart2 = std::min(app::demoOptions().coarseStart2, coarseStart); }
+  if (coarseOnMove >= 0) app::demoOptions().coarseOnMove = coarseOnMove;
   if (gateEnergy > 0) app::demoOptions().gateEnergy = gateEnergy;
 }
 EMSCRIPTEN_KEEPALIVE void tp_init(int ny, int sceneIndex, int readback, int classic, double budget, double maxpix, double manualK) {

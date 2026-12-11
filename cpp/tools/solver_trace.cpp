@@ -34,9 +34,10 @@ struct Args {
   uint32_t n = 256;
   int updates = -1, runs = 1, dragFrom = -1, dragTo = -1, k = 1, f16 = -1, sparse = -1, rings = -1, period = -1, settle = 0, window = 4;
   double calm = -1;
-  int coarseStart = -1;
+  int coarseStart = -1, inner = -1, freezeAt = -1;
   double dragCy = 0.5, gate = -1, voidTol = -1;
   bool script = true;
+  std::vector<std::pair<std::string, double>> sets;  // --set name=value: solver parameters by name
 };
 
 double clamp01(double x) { return std::max(0.0, std::min(1.0, x)); }
@@ -73,7 +74,7 @@ struct FootbridgeScript {
   }
 };
 
-struct Row { double ms = 1e30; bool closed = false, design = false, sparse = false; double J = 0, C = 0, vol = 0, per = 0, volFrac = 0, gate = 0, active = 1, voidErr = 0; };
+struct Row { double ms = 1e30; bool closed = false, design = false, sparse = false; double J = 0, C = 0, vol = 0, per = 0, volFrac = 0, gate = 0, active = 1, voidErr = 0, step = 0, scale = 0; bool coarse = false; };
 
 }  // namespace
 
@@ -94,6 +95,9 @@ int main(int argc, char** argv) {
     else if (k == "--settle") a.settle = std::atoi(next());
     else if (k == "--calm") a.calm = std::atof(next());
     else if (k == "--coarse-start") a.coarseStart = std::atoi(next());
+    else if (k == "--inner") a.inner = std::atoi(next());
+    else if (k == "--freeze-at") a.freezeAt = std::atoi(next());
+    else if (k == "--set") { const std::string kv = next(); const size_t eq = kv.find('='); if (eq == std::string::npos) { std::fprintf(stderr, "--set name=value\n"); return 2; } a.sets.emplace_back(kv.substr(0, eq), std::atof(kv.c_str() + eq + 1)); }
     else if (k == "--sparse") a.sparse = std::atoi(next());
     else if (k == "--rings") a.rings = std::atoi(next());
     else if (k == "--period") a.period = std::atoi(next());
@@ -113,13 +117,32 @@ int main(int argc, char** argv) {
     const topopt::Grid grid{2 * a.n, a.n, a.n};
     topopt::SolverParams params = app::solverParams(*sc);
     if (a.f16 >= 0) params.f16Krylov = a.f16 != 0;
-    params.sparse = a.sparse > 0;  // the tools measure the plain solver unless asked otherwise
+    // without --sparse / --coarse-start: the demos' defaults (apps/common/scenes.h); --sparse 0 --coarse-start 0 --set
+    // coarseOnMove=0: the plain solver
+    if (a.sparse >= 0) params.sparse = a.sparse > 0;
     if (a.rings >= 0) params.sparseRings = a.rings;
     if (a.period > 0) params.sparsePeriod = a.period;
     if (a.voidTol >= 0) params.sparseVoidTol = a.voidTol;
     if (a.calm >= 0) params.sparseCalm = a.calm;
-    params.coarseStart = std::max(0, a.coarseStart);
+    if (a.coarseStart >= 0) { params.coarseStart = a.coarseStart; params.coarseStart2 = std::min(params.coarseStart2, params.coarseStart); }
     if (a.gate > 0) params.gateEnergy = a.gate;
+    if (a.inner >= 0) params.innerSteps = a.inner;
+    for (const auto& [name, v] : a.sets) {
+      if (name == "sdsTau") params.sdsTau = v;
+      else if (name == "scaleMax") params.scaleMax = v;
+      else if (name == "mmMove") params.mmMove = v;
+      else if (name == "sparseMaxActive") params.sparseMaxActive = v;
+      else if (name == "sparseRebuild") params.sparseRebuild = int(v);
+      else if (name == "coarseStart2") params.coarseStart2 = int(v);
+      else if (name == "coarseOnMove") params.coarseOnMove = int(v);
+      else if (name == "takeoverSharpen") params.takeoverSharpen = int(v);
+      else if (name == "sparseGrace") params.sparseGrace = int(v);
+      else if (name == "sparseCalm") params.sparseCalm = v;
+      else if (name == "sparsePeriod") params.sparsePeriod = int(v);
+      else if (name == "eps") params.eps = v;
+      else if (name == "sparsePhiTol") params.sparsePhiTol = v;
+      else { std::fprintf(stderr, "unknown parameter %s\n", name.c_str()); return 2; }
+    }
     std::vector<std::unique_ptr<app::GpuTimer>> timers;
     std::vector<wgpu::Buffer> stage;
     for (int i = 0; i < std::max(1, a.window); i++) {
@@ -147,10 +170,18 @@ int main(int argc, char** argv) {
       } else solver->setLoad(sc->load);
       solver->init();
       app::runUntilReady(gpu, *solver);
-      const double Cref = solver->referenceCompliance();
       std::vector<int> pending;
+      struct Active { bool coarse; double Cref, cells; };  // the grid that ran a pending step
+      std::vector<Active> pendingActive;
       for (int u = 0; u < a.updates; u++) {
         const int tu = u * a.k;  // the scripts are indexed by the update number
+        if (a.freezeAt >= 0 && tu == a.freezeAt) {
+          // from here on the design stays as it is (a gate that never opens): the rows show the state solver alone,
+          // J = the energy estimate of the objective, which rises to the frozen design's J as the state converges
+          topopt::SolverParams frozen = params;
+          frozen.gateEnergy = 1e-30; frozen.sparse = false;
+          solver->setParams(frozen);
+        }
         if (sc->footbridge) {
           if (a.script && script->at(tu, fb.cfg.points, fb.cfg.clearBox)) {
             fb.rebuild(grid.ny);
@@ -169,20 +200,22 @@ int main(int argc, char** argv) {
         for (int j = 0; j < a.k; j++) solver->encodeStep(enc);
         timers[w]->end(enc);
         timers[w]->resolve(enc);
-        enc.CopyBufferToBuffer(solver->scalarSlots(), 0, stage[w], 0, 4096 * 4);
+        // the scalar slots of the grid that ran the step (a coarser one during the opening and after a move of the
+        // controls); read back with the window like any other step, so that the GPU stays busy
+        const topopt::Solver& act = solver->activeSolver();
+        enc.CopyBufferToBuffer(act.scalarSlots(), 0, stage[w], 0, 4096 * 4);
         wgpu::CommandBuffer cb = enc.Finish();
         gpu.device.GetQueue().Submit(1, &cb);
         pending.push_back(u);
-        const bool coarseStep = params.coarseStart > 0 && (u + 1) * a.k <= params.coarseStart;
-        if (pending.size() < size_t(a.window) && !coarseStep && u + 1 < a.updates) continue;
+        // an update on a coarser grid (the opening, or after a move of the controls) is read back at once: its
+        // statistics come through the API, which reports the grid that is running
+        pendingActive.push_back({solver->onCoarseGrid(), act.referenceCompliance(), double(act.grid().cells())});
+        if (pending.size() < size_t(a.window) && u + 1 < a.updates) continue;
         for (size_t i = 0; i < pending.size(); i++) {
           Row& r = rows[size_t(pending[i])];
           r.ms = std::min(r.ms, timers[i]->readMs()[0]);
-          if (coarseStep) {  // the coarse grid's update: its statistics through the API (the window is 1 here)
-            const topopt::Stats st = app::readStats(gpu, *solver);
-            r.J = st.J; r.C = st.C; r.vol = st.vol; r.per = st.per; r.volFrac = st.volFrac; r.design = true;
-            continue;
-          }
+          const double Cref = pendingActive[i].Cref;
+          r.coarse = pendingActive[i].coarse;
           const std::vector<float> S = gpu.readAs<float>(stage[i], 0, 4096);
           const double fv = S[128], rv = S[129];
           r.closed = S[161] > 0.5;
@@ -190,34 +223,38 @@ int main(int argc, char** argv) {
           r.design = S[0] <= params.gateEnergy * S[128];
           r.C = (fv + rv) / Cref; r.vol = S[131]; r.per = S[132];
           r.J = r.C + r.vol + r.per;
-          r.volFrac = double(S[133]) / double(grid.cells());
+          r.volFrac = double(S[133]) / pendingActive[i].cells;
           r.sparse = S[200] > 0.5;
           r.active = S[203] > 0 ? double(S[202]) / double(S[203]) : 1;
           r.voidErr = params.gateEnergy * fv > 0 ? double(S[204]) / (params.gateEnergy * fv) : 0;
+          r.step = S[262]; r.scale = S[126];  // the design step taken (trial length times scale) and the scale after it
         }
         pending.clear();
+        pendingActive.clear();
       }
       gpu.waitIdle();
     }
     if (!a.out.empty()) {
       std::ofstream f(a.out);
-      f << "u\tms\tclosed\tdesign\tJ\tC\tvol\tper\tvolFrac\tgate\tsparse\tactive\tvoidErr\n";
-      char line[256];
+      f << "u\tms\tclosed\tdesign\tJ\tC\tvol\tper\tvolFrac\tgate\tsparse\tactive\tvoidErr\tstep\tscale\tcoarse\n";
+      char line[320];
       for (size_t u = 0; u < rows.size(); u++) {
         const Row& r = rows[u];
-        std::snprintf(line, sizeof line, "%zu\t%.4f\t%d\t%d\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.4g\t%d\t%.4f\t%.4g\n", u, r.ms, int(r.closed), int(r.design), r.J,
-                      r.C, r.vol, r.per, r.volFrac, r.gate, int(r.sparse), r.active, r.voidErr);
+        std::snprintf(line, sizeof line, "%zu\t%.4f\t%d\t%d\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.4g\t%d\t%.4f\t%.4g\t%.4g\t%.4g\t%d\n", u, r.ms, int(r.closed), int(r.design), r.J,
+                      r.C, r.vol, r.per, r.volFrac, r.gate, int(r.sparse), r.active, r.voidErr, r.step, r.scale, int(r.coarse));
         f << line;
       }
     }
     double total = 0, closedMs = 0;
-    int nClosed = 0, nDesign = 0, nSparse = 0;
+    int nClosed = 0, nDesign = 0, nSparse = 0, nCoarse = 0;
+    for (const Row& r : rows) nCoarse += r.coarse;
     std::vector<double> ms;
     for (const Row& r : rows) { total += r.ms; ms.push_back(r.ms); if (r.closed) { nClosed++; closedMs += r.ms; } nDesign += r.design; nSparse += r.sparse; }
     std::sort(ms.begin(), ms.end());
     std::printf("%s %ux%ux%u, %d updates (x%d per step), %d run(s): GPU time %.3f s, median %.2f ms/step; gate closed in %d steps (%.3f s); design moved in %d\n",
                 sc->key.c_str(), grid.nx, grid.ny, grid.nz, a.updates, a.k, a.runs, total / 1000, ms[ms.size() / 2], nClosed, closedMs / 1000, nDesign);
     if (params.sparse) std::printf("  sparse updates: %d of %d; active tiles at the end %.1f%%\n", nSparse, a.updates, 100 * rows.back().active);
+    if (nCoarse) std::printf("  updates on a coarser grid: %d of %d\n", nCoarse, a.updates);
     std::printf("  after updates:");
     for (int u : {25, 50, 100, 150, 200, 300, 350, 400, 500, 600, 700, 800, 950}) if (u <= a.updates) std::printf("  %d: J %.4f %.2f%%", u, rows[size_t(u - 1)].J, 100 * rows[size_t(u - 1)].volFrac);
     std::printf("\n  after GPU s:  ");

@@ -8,7 +8,8 @@
 //                                        box) through the handlers that the mouse callbacks call, then exit 0 / 1
 //                 [--platform x11|wayland]   window system (default: GLFW's choice)
 //                 [--present fifo|mailbox|immediate]   fifo (default) waits for the display's refresh
-//                 [--sparse 0|1] [--coarse-start N]    sparse updates (default 1); the first N updates at half the resolution (default 100)
+//                 [--sparse 0|1] [--coarse-start N]    sparse updates (default 1); the first N updates at half the resolution (default 200)
+//                 [--coarse-move N]      N updates at half the resolution after a move of the controls (default 60)
 //                 [--gate G]             relative energy error of the state below which the design moves (default 1e-2)
 //
 // Every frame shows the optimizer's current iterate. Updates per frame follow the page's scheduler: at least one, more
@@ -77,7 +78,8 @@ Args parse(int argc, char** argv) {
     else if (k == "--maxpix") a.maxpix = std::atof(next());
     else if (k == "--report") a.report = std::atof(next());
     else if (k == "--sparse") app::demoOptions().sparse = std::atoi(next()) != 0;
-    else if (k == "--coarse-start") app::demoOptions().coarseStart = std::atoi(next());
+    else if (k == "--coarse-start") { app::demoOptions().coarseStart = std::atoi(next()); app::demoOptions().coarseStart2 = std::min(app::demoOptions().coarseStart2, app::demoOptions().coarseStart); }
+    else if (k == "--coarse-move") app::demoOptions().coarseOnMove = std::atoi(next());
     else if (k == "--gate") { const double gate = std::atof(next()); if (gate > 0) app::demoOptions().gateEnergy = gate; }
     else if (k == "--selftest") a.selftest = true;
     else if (k == "--platform") a.platform = next();
