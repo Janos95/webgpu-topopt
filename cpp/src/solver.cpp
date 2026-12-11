@@ -1877,7 +1877,26 @@ struct Solver::Impl {
         Ops vcS;
         xc = vcycleFrom(vcS, 1, c1.b, z, vo);
         buildActive = false;
-        for (const Op& op : vcS) st.push_back(wrapInd(op, IND_SPARSE));
+        Ops vcD;
+        if (vcycleFrom(vcD, 1, c1.b, z, vo).Get() != xc.Get() || vcD.size() != vcS.size()) throw std::logic_error("topopt::Solver: V-cycle buffers");
+        // The two differ on the levels with a mask of the active nodes only (level 1 in the demos: its mask, and the
+        // tiles that the sparse one leaves out): the kernels of the levels below are the same and are dispatched
+        // once, for both.
+        const size_t masked = actMask.size() - 1;
+        auto own = [&](const Op& op) {
+          const size_t at = op.name.rfind("@L");
+          if (at == std::string::npos) throw std::logic_error("topopt::Solver: V-cycle kernel without a level");
+          return size_t(std::atoi(op.name.c_str() + at + 2)) <= masked;
+        };
+        for (size_t i = 0; i < vcS.size(); i++) {
+          if (own(vcS[i]) != own(vcD[i])) throw std::logic_error("topopt::Solver: V-cycle order");
+          if (own(vcS[i])) {
+            st.push_back(wrapInd(vcS[i], IND_SPARSE));
+            st.push_back(wrapInd(vcD[i], IND_DENSE));
+          } else {
+            st.push_back(wrapInd(vcS[i], IND_STATE1));
+          }
+        }
         if (tL1.flags) {
           // a sparse state step has zeroed the level-1 tiles that have no active node; a dense one writes other
           // values there (see tL1)
@@ -1886,9 +1905,6 @@ struct Solver::Impl {
             st.push_back(wrapInd(opTileMark(*tl, 0, 2), IND_DENSE));
           }
         }
-        Ops vcD;
-        if (vcycleFrom(vcD, 1, c1.b, z, vo).Get() != xc.Get()) throw std::logic_error("topopt::Solver: V-cycle buffers");
-        for (const Op& op : vcD) st.push_back(wrapInd(op, IND_DENSE));
       } else {
         st.push_back(wrapList(opResidRestrict(0, zTmp, r, c1.b, true), IND_SPARSE, tCoarse));
         Ops vc;

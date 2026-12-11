@@ -170,6 +170,22 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   rebuilt, and `blur` with `TMASK` reads the marks in updates whose design step runs on the tiles). The design step gets the same values: the traces of the four demo sessions at
   512x256x256 are identical in every column but the time, and so are the final designs. Per sparse update this saves
   0.6 ms on the cantilever (19% of the tiles active) and about 0.2 ms on the other scenes.
+- With `sparseBlurMask` the gradient pass itself is limited in the same way (margins (6, 11, 11) cells). It also
+  gives the objective's volume and perimeter sums as one partial sum per workgroup; these have a buffer of their own
+  (`PART_GRAD`), and a workgroup that is left out keeps its partial sum. That is right while the design has changed
+  only on the tiles of the same active set since the workgroup last ran: word 9 of the tile counts says so (`setu`
+  sets it after a design step on the tiles and clears it after one on the whole grid; `tilelist` clears it at every
+  rebuild), and the update after a clearing runs every workgroup.
+- Level 1 of the sparse state step (with `sparseCoarseMasks` and `sparseBlurMask`): the level holds every node
+  outside the active set, so its block-Jacobi sweeps and its residual + restriction write zeros on the tiles
+  without active nodes. Each such tile (two tilings, `tL1` and `tL1R`, flags from `tileflag` with `DIRTY`) has a
+  state: 1 active; 2 not active, but the level's buffers hold other values there; 0 not active and zeroed. `bjac`
+  and `resrest` with `LSKIP` return at once on tiles in state 0. A sparse state step turns 2 into 0 afterwards, a
+  dense one 0 into 2 (`tilemark`), and a rebuild gives a tile that is no longer active 2. The first sweep (`jac0`)
+  still runs on the whole level. The kernels of the levels below level 1 are the same for the sparse and the dense
+  V-cycle and are dispatched once.
+- The rebuild of the active set makes the five tile lists in two steps: `tileflag` with a thread per tile, then
+  `tilelist`, one workgroup that counts and writes the list (0.35 instead of 1.05 ms per rebuild at 512x256x256).
 - In the sparse solver the coarse multigrid levels follow the design only when a state step needs them (no option).
   The plain solver pools the stiffness of the levels 2 and up and factorizes the coarsest level after every design
   step (0.35 ms at any grid size). With `stateEvery` an update may take no state step, and the design step after it
