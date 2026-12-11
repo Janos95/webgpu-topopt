@@ -22,10 +22,11 @@ done**: large rearrangements of the design run on the half-resolution grid, and 
    rebuilt after every 4th sparse update, sparse whenever the gate is open): safe now because the full grid no longer
    sees large moves.
 
-One exception, for equivalence of the designs: a `setPrimitives` that changes **void regions only** (the footbridge's
-clearance box) stays on the full grid. At 256x128x128 the box push makes the solver grow an arch beside and above the
-deck (the plain 2beff76 solver does the same when the whole session runs at that resolution); the 512 baseline never
-grows it, so the entry does not let the coarse grid handle that move.
+One adjustment of the coarse grid's regions, for equivalence of the designs (`coarseVoidStrip`, demos: 4): on the
+coarse grid the void kept above a ribbon reaches at least four coarse cells beyond the ribbon's edges. Without it the
+half-resolution grid grows an arch beside and above the footbridge deck when the clearance box is pushed under it (the
+plain 2beff76 solver does the same when the whole session runs at 256x128x128: the strip of void beside the deck is
+1.5 cells wide there and does not stop material from growing up along it; at 512 it is 3 cells and does).
 
 Tried and not in the entry (see "What I tried" below): a quarter-resolution start, a Krylov-accelerated (K-cycle)
 closed-gate state step, sparse updates right after a hand-back, larger design steps.
@@ -78,9 +79,9 @@ Measured on the local RTX 4070 Ti SUPER, 512x256x256, Dawn v20260911 (`cpp/build
 
 | | base | corners | deck | footbridge |
 | --- | --- | --- | --- | --- |
-| session GPU s, baseline -> entry | 8.48 -> 5.72 | 8.79 -> 6.03 | 10.79 -> 6.66 | 18.24 -> 10.71 |
-| settled J (150 more state updates), baseline -> entry | 5.6782 -> 5.6510 | 4.7114 -> 4.6918 | 4.4168 -> 4.3128 | 4.5079 -> 4.5151 |
-| GPU s of the scripted drag itself | 0.40 -> 0.06 | 0.31 -> 0.06 | 0.33 -> 0.06 | spline drags 1.65 -> 0.30, box push 1.60 -> 1.49 |
+| session GPU s, baseline -> entry | 8.48 -> 5.64 | 8.79 -> 5.94 | 10.79 -> 6.73 | 18.24 -> 8.00 |
+| settled J (150 more state updates), baseline -> entry | 5.6782 -> 5.6510 | 4.7114 -> 4.6918 | 4.4168 -> 4.3128 | 4.5079 -> 4.4988 |
+| GPU s of the scripted drag itself | 0.40 -> 0.06 | 0.31 -> 0.06 | 0.33 -> 0.06 | 1.6 to 1.7 -> 0.3 to 0.5 (each of the three) |
 
 J at equal accumulated GPU time (c: the value is the coarse grid's):
 
@@ -93,7 +94,7 @@ J at equal accumulated GPU time (c: the value is the coarse grid's):
 | base, after the load drag | 5.749 / 5.674 | 5.732 / 5.663 | 5.711 / 5.656 |
 | corners, after the load drag | 4.905 / 4.725c | 4.767 / 4.698 | 4.749 / 4.694 |
 | deck, after the pad drag | -0.46 (unconverged) / 4.418c | -30.2 (unconverged) / 4.538 | 5.815 / 4.393 |
-| footbridge, after the box push (full grid in both) | -15.3 (unconverged) / 6.585 | 5.521 / 5.336 | 4.637 / 4.614 |
+| footbridge, after the box push | -15.3 (unconverged) / 4.6 | 5.521 / 4.55 | 4.637 / 4.52 |
 
 Stills of the end of the four sessions, baseline left, entry right: `scratch/fable/contest/stills/all_pairs2.png`
 (same topologies on base, corners and footbridge; the deck's arches carry fewer, thicker hangers).
@@ -103,7 +104,6 @@ Stills of the end of the four sessions, baseline left, entry right: `scratch/fab
 - Deck and footbridge opening: the full grid takes over at 0.9 s instead of 0.4 s and needs about 30 updates to work
   off the difference between the coarse and the fine model (thin branches under the deck); between 0.5 s and 1.5 s
   its J is up to 0.07 above the baseline's, from then on equal or lower.
-- Footbridge, settled J 0.16% above the baseline (within the 1% rule); the box push is as slow as in the baseline.
 - While the coarse grid runs, the picture is blocky (2x2x2 cells), for the drag and 100 updates after it (about
   0.4 s of GPU time at 512).
 - Memory is unchanged (2.9 GiB, 4.0 GiB on the footbridge); 1024x512x512 does not fit in 16 GB (dense storage).

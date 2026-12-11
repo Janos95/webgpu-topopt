@@ -105,11 +105,14 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   p -> p^2 / (p^2 + (1 - p)^2) narrows it to the fine width at its place (`takeoverSharpen = 1`). The interpolated
   displacement is right in shape but belongs to a slightly stiffer discretization: `takeoverScale` multiplies it by
   f.v / v.Kv, its energy minimum along itself, which usually leaves the gate open at the first update.
-  A `setPrimitives` that changes void regions only (a clearance box pushed through the design) stays on the full
-  grid and ends a coarse phase that an earlier move started: where the box cuts the structure, the half-resolution
-  grid reroutes it differently (it nucleates material at twice the distance; on the footbridge an arch beside the
-  deck appears, as it does when the whole session runs at 256x128x128).
-- The demos run the opening as 200 updates at half the resolution, `coarseOnMove = 100`, both takeover options, and
+  The coarse grid's prescribed regions are the full grid's, with two adjustments where a thin feature would fall
+  between cells: a ribbon is at least one coarse cell thick, and with `coarseVoidStrip = 4` the void kept above a
+  ribbon reaches at least four coarse cells beyond its edges. (A thinner strip does not keep material from growing up
+  beside the ribbon: at 256x128x128 the footbridge grows an arch beside its deck when the clearance box is pushed
+  under it, which the 512 grid, with a strip of three of its own cells, does not.) `voidMovesOnFullGrid` keeps
+  moves that change void regions only on the full grid instead.
+- The demos run the opening as 200 updates at half the resolution, `coarseOnMove = 100`, both takeover options,
+  `coarseVoidStrip = 4`, and
   looser sparse settings than the library's defaults (`sparsePeriod = 16`, `sparseRebuild = 4`, `sparseCalm = 1`):
   since large moves of the design now happen on the coarse grid, the full grid only refines. `coarseStart2` is off
   in the demos: a quarter-resolution start reaches a given objective sooner and settles about 1% lower, but its

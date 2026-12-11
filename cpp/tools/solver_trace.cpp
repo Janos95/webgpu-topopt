@@ -126,14 +126,15 @@ int main(int argc, char** argv) {
     if (a.coarseStart >= 0) { params.coarseStart = a.coarseStart; params.coarseStart2 = std::min(params.coarseStart2, params.coarseStart); }
     if (a.gate > 0) params.gateEnergy = a.gate;
     int deckThick = 0;
+    double hrFrac = 0, hrHeight = 0;
     for (const auto& [name, v] : a.sets) {
       if (name == "sdsTau") params.sdsTau = v;
       else if (name == "scaleMax") params.scaleMax = v;
       else if (name == "mmMove") params.mmMove = v;
       else if (name == "sparseMaxActive") params.sparseMaxActive = v;
       else if (name == "sparseRebuild") params.sparseRebuild = int(v);
-      else if (name == "sdsWidth") params.sdsWidth = v;
-      else if (name == "sdsWidthCoarse") params.sdsWidthCoarse = v;
+      else if (name == "voidMovesOnFullGrid") params.voidMovesOnFullGrid = v != 0;
+      else if (name == "coarseVoidStrip") params.coarseVoidStrip = v;
       else if (name == "coarseStart2") params.coarseStart2 = int(v);
       else if (name == "coarseOnMove") params.coarseOnMove = int(v);
       else if (name == "takeoverSharpen") params.takeoverSharpen = int(v);
@@ -142,7 +143,9 @@ int main(int argc, char** argv) {
       else if (name == "sparsePeriod") params.sparsePeriod = int(v);
       else if (name == "eps") params.eps = v;
       else if (name == "sparsePhiTol") params.sparsePhiTol = v;
-      else if (name == "deckThickCells") deckThick = int(v);  // (experiment: the footbridge deck's thickness in cells)
+      else if (name == "deckThickCells") deckThick = int(v);  // (experiments: the footbridge deck's thickness in cells,
+      else if (name == "headroomWidthFrac") hrFrac = v;        //  the width of the void above it relative to the deck's)
+      else if (name == "headroom") hrHeight = v;
       else { std::fprintf(stderr, "unknown parameter %s\n", name.c_str()); return 2; }
     }
     std::vector<std::unique_ptr<app::GpuTimer>> timers;
@@ -166,6 +169,8 @@ int main(int argc, char** argv) {
       if (sc->footbridge) {
         fb.cfg = app::defaultFootbridgeConfig(grid.lx(), grid.lz());
         if (deckThick > 0) fb.cfg.deckThickCells = deckThick;
+        if (hrFrac > 0) fb.cfg.headroomWidthFrac = hrFrac;
+        if (hrHeight > 0) fb.cfg.headroom = hrHeight;
         script = std::make_unique<FootbridgeScript>(fb.cfg);
         if (a.script) script->at(0, fb.cfg.points, fb.cfg.clearBox);
         fb.rebuild(grid.ny);

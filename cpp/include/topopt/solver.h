@@ -48,9 +48,6 @@ struct SolverParams {
   double gateEnergy = 1e-3;  // the design moves only while the relative energy error of the state is below this
   double scaleMax = 1;
   double sdsTau = 0.15;      // step scale of the smoothed-gradient direction
-  // Width of the direction's smoothing kernel relative to the standard one (in cells), and the factor that the
-  // coarse grid's kernel gets on top (0.5: the same width in domain units as on this grid).
-  double sdsWidth = 1, sdsWidthCoarse = 1;
   // Storage of the state solver's work vectors (search direction, preconditioned residual, coarse multigrid
   // vectors): true = scaled f16 pairs (half the memory traffic; what the standard scenes use), false = f32. Thin
   // prescribed plates under a distributed load (the footbridge) need f32: with f16 the Krylov iteration stalls.
@@ -83,9 +80,15 @@ struct SolverParams {
   // design (averaged over 2x2x2 cells) and displacement to the half-resolution grid, which runs the updates until
   // coarseOnMove updates have passed without a further move; then the full grid takes over as after the opening.
   // phi() shows the coarse design meanwhile. 0: off. Needs the same grid sizes as coarseStart. A setPrimitives that
-  // changes void regions only stays on the full grid (and ends a coarse phase that an earlier move started): where
-  // a void box cuts through the structure, the coarse grid reroutes it differently from the full grid.
+  // changes void regions only stays on the full grid (and ends a coarse phase that an earlier move started) when
+  // voidMovesOnFullGrid is set.
   int coarseOnMove = 0;
+  bool voidMovesOnFullGrid = false;
+  // On the coarse grid the void kept above a ribbon reaches at least this many (coarse) cells beyond the ribbon's
+  // edges (0: as on this grid, relative to the ribbon's width). A strip of fewer than four cells does not keep
+  // material from growing up beside the ribbon: at 256x128x128 the footbridge grows an arch beside its deck when the
+  // clearance box is pushed under it, which the 512x256x256 grid (strip of three of its cells) does not.
+  double coarseVoidStrip = 0;
   // How the full grid's start design is made from the coarse one at a takeover: 0 trilinear interpolation, 1 the
   // same with every interface narrowed to this grid's width at its place, 2 narrowed so that the integral of phi^2
   // across it (the material and stiffness of the member) is kept. See shaders/solver/upphi.wgsl.

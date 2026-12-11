@@ -32,12 +32,12 @@ fn inPad(ex: u32, ey: u32, ez: u32) -> bool {
 @group(0) @binding(3) var<storage, read> PHI: array<f32>;
 #endif
 #include "solver/inc/f16.wgsl"
-const KW_0: f32 = ${KW_0};
-const KW_1: f32 = ${KW_1};
-const KW_2: f32 = ${KW_2};
-const KW_3: f32 = ${KW_3};
-const KW_4: f32 = ${KW_4};
-const KW_5: f32 = ${KW_5};
+const KW_0: f32 = 0.251757875;
+const KW_1: f32 = 0.207842304;
+const KW_2: f32 = 0.115494912;
+const KW_3: f32 = 0.0413614080;
+const KW_4: f32 = 0.00862617600;
+const KW_5: f32 = 0.000796262400;
 
 fn reflectIdx(idx: i32, lim: i32) -> u32 {
   var q = idx;

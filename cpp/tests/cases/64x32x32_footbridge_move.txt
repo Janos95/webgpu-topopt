@@ -4,6 +4,7 @@ param coarseStart2 30
 param coarseOnMove 20
 param takeoverSharpen 1
 param takeoverScale 1
+param coarseVoidStrip 4
 param sparse 1
 param sparseMaxActive 1
 param sparseRebuild 4

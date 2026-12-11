@@ -319,19 +319,6 @@ struct Solver::Impl {
     d.set("BZ_DESIGN_U", std::to_string(bzd) + "u").set("BZ_DESIGN", std::to_string(bzd));
     d.set("AE_SCALE", toPrecision(aeScale)).set("AE_INV_SCALE", toPrecision(1 / aeScale));
     d.set("SHARP_K", o.takeoverSharpen == 2 ? "2.718281828" : "1.0");
-    {
-      // weights of the direction's smoothing kernel: five passes of (a, 1 - 2a, a), a = 0.2 * sdsWidth^2 (the
-      // standard kernel as the literals that the reference implementation used)
-      static const char* kStd[6] = {"0.251757875", "0.207842304", "0.115494912", "0.0413614080", "0.00862617600", "0.000796262400"};
-      double w[11] = {0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0};
-      const double a = 0.2 * o.sdsWidth * o.sdsWidth;
-      for (int pass = 0; pass < 5; pass++) {
-        double n[11] = {};
-        for (int i = 1; i < 10; i++) n[i] = a * w[i - 1] + (1 - 2 * a) * w[i] + a * w[i + 1];
-        std::copy(n, n + 11, w);
-      }
-      for (int k = 0; k < 6; k++) d.set("KW_" + std::to_string(k), o.sdsWidth == 1 ? std::string(kStd[k]) : toPrecision(w[5 + k]));
-    }
     d.set("G_SCALE", toPrecision(gScale())).set("G_INV_SCALE", toPrecision(1 / gScale()));
     d.set("D_SCALE", toPrecision(dScale())).set("D_INV_SCALE", toPrecision(1 / dScale()));
     // elasticity constants of the modal element matrix
@@ -1379,7 +1366,6 @@ struct Solver::Impl {
     c.coarseStart = std::min(o.coarseStart2, o.coarseStart);  // its own opening on a quarter of this resolution
     c.coarseStart2 = 0;
     c.coarseOnMove = 0;
-    c.sdsWidth = o.sdsWidth * o.sdsWidthCoarse;
     c.sparse = false;
     c.loadPad = o.loadPad > 0 ? (o.loadPad + 1) / 2 : 0;
     return c;
@@ -1388,7 +1374,14 @@ struct Solver::Impl {
   std::vector<Primitive> coarsePrims() const {
     std::vector<Primitive> v = lastPrims;
     const double hc = 2.0 / g.ny;
-    for (Primitive& pr : v) if (pr.kind == Primitive::Kind::Ribbon) pr.t = std::max(pr.t, hc);
+    for (Primitive& pr : v) {
+      if (pr.kind != Primitive::Kind::Ribbon) continue;
+      pr.t = std::max(pr.t, hc);
+      // The void kept above a ribbon reaches a little beyond its edges. A strip of fewer than four cells does not
+      // keep material from growing up beside the ribbon (the interfaces are about three cells wide), so on the
+      // coarse grid it gets at least that width.
+      if (pr.headroom > 0 && pr.r > 0 && o.coarseVoidStrip > 0) pr.headroomWidthFrac = std::max(pr.headroomWidthFrac, 1 + o.coarseVoidStrip * hc / pr.r);
+    }
     return v;
   }
   void startCoarse() {
@@ -1888,7 +1881,7 @@ void Solver::setPrimitives(std::span<const Primitive> primitives, const RegionOp
   // the box cuts the structure, the half-resolution grid reroutes it differently from the full grid (it nucleates
   // material at twice the distance; on the footbridge an arch beside the deck appears that the full grid never
   // grows). Such a move also ends a coarse phase that an earlier move started.
-  const bool voidOnly = d_->onlyVoidChanged(primitives);
+  const bool voidOnly = d_->o.voidMovesOnFullGrid && d_->onlyVoidChanged(primitives);
   d_->setPrimitives(primitives, options);
   if (voidOnly) {
     if (d_->coarsePhase && d_->detour) d_->coarseTarget = d_->coarseIter;
