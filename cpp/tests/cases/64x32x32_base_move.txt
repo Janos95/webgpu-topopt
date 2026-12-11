@@ -10,6 +10,7 @@ param sparseMaxActive 1
 param sparseRebuild 4
 param sparsePeriod 16
 param sparseCalm 1
+param sparseRings 1
 param gamma 0.35
 param loadPad 0
 param f16Krylov 1

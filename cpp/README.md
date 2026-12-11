@@ -142,7 +142,8 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   `guardedDispatch = false` gives the indirect dispatches back.
 - The demos run the opening as 200 updates at half the resolution, `coarseOnMove = 100`, both takeover options,
   `coarseVoidStrip = 4`, `stateEvery = 3`, `sparseStay = 4`, and
-  looser sparse settings than the library's defaults (`sparsePeriod = 16`, `sparseRebuild = 4`, `sparseCalm = 1`):
+  looser sparse settings than the library's defaults (`sparsePeriod = 16`, `sparseRebuild = 4`, `sparseCalm = 1`,
+  `sparseRings = 1`):
   since large moves of the design now happen on the coarse grid, the full grid only refines. `coarseStart2` is off
   in the demos: a quarter-resolution start reaches a given objective sooner and settles about 1% lower, but its
   designs are visibly simpler (fewer members) than those that start at half the resolution.

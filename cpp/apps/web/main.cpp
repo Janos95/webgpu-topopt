@@ -53,7 +53,7 @@ struct WebApp {
   bool coarseNow = false;
   int inflight = 0;
   uint64_t updates = 0, updCount = 0, frames = 0, rafCount = 0, encoded = 0;
-  double fpsT0 = 0, fps = 0, updRate = 0, rafRate = 60, startT = 0;
+  double fpsT0 = 0, fps = 0, updRate = 0, rafRate = 60, startT = 0, readyT = 0;
   wgpu::QuerySet qs;
   wgpu::Buffer qResolve;
   std::vector<TsRead> tsPool;
@@ -209,6 +209,9 @@ void frame(double now) {
   }
   if (a.busy && a.solver->ready() && a.renderer) {  // scene set up: the first update runs with the next frame
     a.busy = false;
+    // the frame-rate window starts with the scene: the frames before it (set-up, the first use of the pipelines) say
+    // nothing about what the budget should be
+    a.frames = 0; a.updCount = 0; a.rafCount = 0; a.fpsT0 = now; a.readyT = now;
     if (!a.announced) { a.announced = true; tp_event("ready", a.scene->key.c_str()); }
     return;
   }
@@ -305,7 +308,7 @@ void frame(double now) {
     const double dt = now - a.fpsT0;
     a.fps = a.frames * 1000 / dt; a.updRate = a.updCount * 1000 / dt; a.rafRate = a.rafCount * 1000 / dt;
     if (a.running && !a.busy && a.manualK <= 0) {  // the budget shrinks when frames get dropped and grows back otherwise
-      if (a.fps < 0.92 * a.rafRate) a.budget = std::max(std::min(6.0, a.targetMs), a.budget * 0.9);
+      if (a.fps < 0.92 * a.rafRate) { if (now - a.readyT > 1500) a.budget = std::max(std::min(6.0, a.targetMs), a.budget * 0.9); }
       else if (a.fps > 0.97 * a.rafRate) a.budget = std::min(a.targetMs, a.budget + 0.25);
     }
     a.frames = 0; a.updCount = 0; a.rafCount = 0; a.fpsT0 = now;

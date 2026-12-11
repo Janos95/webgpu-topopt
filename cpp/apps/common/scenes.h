@@ -68,6 +68,9 @@ struct DemoOptions {
   // coarse grid now, so the full grid's sparse updates can be used more freely than the library's defaults do: a
   // dense update every 16th, the active set rebuilt after every 4th sparse update, and sparse whenever the gate is open.
   int sparsePeriod = 16, sparseRebuild = 4;
+  // The active set reaches one brick (4 cells) beyond the bricks that hold material instead of two
+  // (SolverParams::sparseRings): the design moves by less than a cell per update and the set is rebuilt every 4th.
+  int sparseRings = 1;
   double sparseCalm = 1.0;
   // A sparse update that leaves the gate closed by a factor of at most 4 is followed by another sparse update (one
   // more state step on the active tiles), twice in a row at most, before dense updates take over
@@ -92,7 +95,7 @@ inline topopt::SolverParams solverParams(const Scene& sc, topopt::SolverParams p
   p.takeoverSharpen = demoOptions().takeoverSharpen; p.takeoverScale = demoOptions().takeoverScale;
   p.coarseVoidStrip = demoOptions().coarseVoidStrip; p.deferShow = demoOptions().deferShow;
   p.sparsePeriod = demoOptions().sparsePeriod; p.sparseRebuild = demoOptions().sparseRebuild; p.sparseCalm = demoOptions().sparseCalm;
-  p.stateEvery = demoOptions().stateEvery; p.sparseStay = demoOptions().sparseStay;
+  p.stateEvery = demoOptions().stateEvery; p.sparseStay = demoOptions().sparseStay; p.sparseRings = demoOptions().sparseRings;
   p.gateEnergy = demoOptions().gateEnergy;
   return p;
 }
