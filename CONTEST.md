@@ -107,7 +107,7 @@ to the GPU time; they agree within 3%.
 cpp/tools/fetch_deps.sh all                      # once (Dawn, Dawn v20260911 for the fingerprints, ninja, emsdk)
 cmake -S cpp -B cpp/build/ref -G Ninja -DCMAKE_MAKE_PROGRAM=$PWD/cpp/third_party/tools/ninja \
       -DDawn_DIR=$PWD/cpp/third_party/dawn-v20260911.162847/lib64/cmake/Dawn && cmake --build cpp/build/ref
-cpp/tests/check.sh                               # 20 scripted sessions + recorder: all fingerprints match
+cpp/tests/check.sh                               # 21 scripted sessions + recorder: all fingerprints match
 cpp/tools/build_web.sh --check                   # cpp/web/ is up to date
 node cpp/tests/page_check.mjs 128                # page check passed
 
@@ -128,14 +128,15 @@ cpp/build/ref/apps/topopt_solver_trace --scene footbridge --n 256 --runs 3 --set
   blocks only when 2 x `--window` steps are in flight. (Before, each readback submitted a copy and waited for it,
   which drained the queue.) The summary prints the wall time of the session.
 - New columns at the end of the tsv: `step`, `scale`, `coarse` (1: the update ran on the coarse grid; J, C, vol,
-  per, volFrac, gate, closed are then that grid's), `skip` (1: the update had no state step). New options:
-  `--set name=value`, `--freeze-at U`, `--baseline`.
+  per, volFrac, gate, closed are then that grid's), `skip` (1: the update had no state step), `dpred` (what the
+  design step's surrogate promised, relative to J). New options: `--set name=value`, `--freeze-at U`, `--baseline`.
 
 ## Measurements
 
 All on the local RTX 4070 Ti SUPER (NVIDIA 595.71), Dawn v20260911 (`cpp/build/ref`), 512x256x256, minima over three
-rounds, entry = 4941492 (the hand-in commit differs from it in this file, the page text, a comment in one kernel, the
-trace tool's usage text and the option `sparseCoarseMasks`, which is off). Baseline = 2beff76 binary with
+rounds, entry = 4941492. The hand-in commit adds options that are off in the demos (`sparseCoarseMasks`, `coarseAdaptTol`),
+a column `dpred` in the trace's tsv, a comment and this file; its four sessions are identical to the measured ones
+in every column but the times (checked). Baseline = 2beff76 binary with
 `--sparse 1 --coarse-start 100`. Tables from `scratch/fable/contest/report.py fin3/base fin3/entry` (the tsv files
 and logs are in `scratch/fable/contest/fin3/`; `fin/` and `fin2/` hold two earlier rounds of earlier commits).
 
@@ -301,10 +302,11 @@ arches carry fewer, thicker hangers at a J that is 2.2% lower).
 
 ## Checks (the hand-in commit, built from a clean worktree)
 
-- `cpp/tests/check.sh`: all 21 fingerprints match. The 17 of 2beff76 are unchanged; four cases are new:
+- `cpp/tests/check.sh`: all 22 fingerprints match. The 17 of 2beff76 are unchanged; five cases are new:
   `64x32x32_{base,deck,footbridge}_move` (coarse opening with a second level, coarse grid on moves, hand-back
-  options, `stateEvery`, `coarseVoidStrip`, `sparseStay`, `sparseRings 1`, `sparseRebuildRatio`) and
-  `128x64x64_base_sparse_cmask` (`sparseCoarseMasks`, an option that is off in the demos).
+  options, `stateEvery`, `coarseVoidStrip`, `sparseStay`, `sparseRings 1`, `sparseRebuildRatio`),
+  `128x64x64_base_sparse_cmask` (`sparseCoarseMasks`) and `64x32x32_base_adapt` (`coarseAdaptTol`); the last two
+  cover options that are off in the demos.
 - `cpp/tools/build_web.sh --check`: up to date. `node cpp/tests/page_check.mjs 128`: passed.
 - Page text: 3d.html describes the 200-update coarse opening, the hand-back, the coarse grid on moves (with the
   coarse deck's thickness and the void strip), sparse updates including the stay rule and the rebuilds of the
@@ -346,6 +348,20 @@ arches carry fewer, thicker hangers at a J that is 2.2% lower).
 - Quarter-resolution start (`coarseStart2`, kept as an option, off): reaches the baseline's J(348) sooner and
   settles 1% lower, but the designs are visibly simpler (base: 3 holes instead of 5).
 - Keeping the CG search direction across design steps: the gate stays closed in 446 to 673 of 700 updates.
+- **More of the work on the coarse grid: faster by the objective, but simpler designs.** The coarse grid keeps
+  finding layouts of lower objective for a long time (the cantilever's coarse objective still falls by 0.05% per
+  20 updates after 320 updates). With 200 instead of 100 coarse updates after a move the deck's frozen design is at
+  J = 4.306 one second after the load drag (with 100: 4.37 after 2.2 s; baseline: 4.58 after 3.1 s), and with an
+  adaptive end of the coarse phases (`coarseAdaptTol = 5e-4`: a phase ends when the coarse objective changes by less
+  than 0.05% over 20 updates twice in a row; opening 100 to 400 updates, after a move 60 to 300) the four sessions
+  take 2.29 / 2.56 / 3.79 / 4.88 s of GPU time and settle at 5.6370 / 4.6730 / 4.2728 / 4.4970. But the layouts that
+  the coarse grid settles into have fewer members than the full grid's: the cantilever ends with three holes instead
+  of five, corners loses braces, the deck's two arches come out unequal
+  (`scratch/fable/contest/stills/adapt/all_triples.png`: baseline, entry, adaptive). That is the degradation the
+  rules exclude, so both are off: the demos keep 200 coarse updates in the opening and 100 after a move, which give
+  the baseline's topologies on base, corners and footbridge. `coarseAdaptTol` stays in the code as an option
+  (`?adapt=5e-4&coarse=400&move=300` on the page) with its readback (`Solver::pendingDecision`), in case the
+  owner prefers those designs.
 - Coarse levels that hold their nodes outside the active set in sparse updates (`sparseCoarseMasks`, in the code
   as an option, off): the root-cause treatment of point 7. With one such level the closed-gate updates on the full
   grid go from 39 to 20 (deck) and from 40 to 14 (footbridge) and corners skips more state steps, but the objective

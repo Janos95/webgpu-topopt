@@ -55,18 +55,21 @@ inline const Scene* findScene(const std::string& key) {
 // Solver options that the demos share; a frontend sets them (command line, URL) before it creates a solver.
 struct DemoOptions {
   bool sparse = true;     // sparse updates while the state is calm (SolverParams::sparse)
-  // The coarse phases last until the coarse grid's objective stands still (SolverParams::coarseAdaptTol: it changes
-  // by less than 0.05% over 20 updates, twice in a row). How long the coarse grid keeps finding better layouts
-  // differs a lot: about 340 updates in the opening of the cantilever, 160 on the footbridge.
-  double coarseAdaptTol = 5e-4;
+  int coarseStart = 200;  // updates of the opening that run at half the resolution (SolverParams::coarseStart)
+  // Coarse phases that last until the coarse grid's objective stands still (SolverParams::coarseAdaptTol; coarseStart
+  // and coarseOnMove are then the longest ones). Off: the coarse grid keeps finding layouts with a lower objective
+  // for a long time (340 updates in the opening of the cantilever), but they have fewer members than the full
+  // grid's. With 5e-4 the sessions take 20 to 30% less GPU time and settle up to 1% lower, and the cantilever has
+  // three holes instead of five.
+  double coarseAdaptTol = 0;
   int coarseAdaptMinStart = 100, coarseAdaptMinMove = 60;  // the shortest opening / phase after a move
-  int coarseStart = 400;  // the longest opening at half the resolution (SolverParams::coarseStart)
   // Of those, at a quarter of the resolution (SolverParams::coarseStart2). Off: it reaches the same objective sooner
   // (and settles about 1% lower), but its designs are visibly simpler than those of an opening at half the resolution.
   int coarseStart2 = 0;
-  // The longest phase at half the resolution after a move of the load or the regions (SolverParams::coarseOnMove):
-  // 60 to 80 updates after a small move, 200 to 300 after one that rearranges the design.
-  int coarseOnMove = 300;
+  // Updates at half the resolution after a move of the load or the regions (SolverParams::coarseOnMove). More of
+  // them reach a given objective sooner (with 200 the deck is at 4.31 one second after its load drag instead of
+  // three), but with layouts of fewer members: the deck's two arches come out unequal.
+  int coarseOnMove = 100;
   int takeoverSharpen = 1;  // the full grid's start design: interfaces narrowed to its width (SolverParams::takeoverSharpen)
   bool takeoverScale = true;  // and its start displacement scaled to its energy minimum (SolverParams::takeoverScale)
   double coarseVoidStrip = 4; // the void beside a ribbon on the coarse grid, in its cells (SolverParams::coarseVoidStrip)
