@@ -371,6 +371,21 @@ moves, which are 76 and 116 updates apart in the script.
   (`scratch/fable/contest/pageshots/cv_pair.png`: blocks left, interpolated right). It is off because the rules
   rule out smoothing; I read interpolating a coarse field for display as not being that, but it is the owner's call.
 - The footbridge's and the deck's full-grid updates cost 10 ms, so the page runs about one per frame there.
+- The deck after its pad drag is the reason for the deck's x1.72: the load then sits on a stretch of the deck that
+  nothing supports yet, and the state is slow to converge there on either grid. The coarse grid's gate is closed in
+  48 of its 52 updates of that phase (it takes 4 design steps), and after the hand-back the full grid takes 14
+  closed-gate dense updates in a row (0.41 s) before its first design step and 18 more among the next 35 while the
+  design rearranges: updates 400 to 450 cost 1.2 s of the session's 6.2 s. My reading, not tested: waiting for the coarse
+  gate would not help, since it opens just before the hand-back and the full grid's deck (half as thick) bends
+  differently; what helps is more design work on the coarse grid, which costs the equal arches (see above).
+- What a sparse full-grid update consists of (`topopt_solver_profile --scene deck --n 256 --at 300 --sparse 1 --raw`,
+  measured; 10.3 ms there with the library's sparse settings): the state step on the active tiles 4.3 ms (five
+  passes over the displacement fields at about 500 GB/s, the memory bandwidth), its coarse levels 1.4 ms, the
+  coarsest level's factorization 0.3 ms, the design step 0.8 ms on the active tiles plus 1.85 ms for the gradient
+  and its smoothing, which are six passes over the whole grid in every update of every scene. Those 1.85 ms are
+  more than half of a base update without a state step (3.4 ms) and the largest item left that I see: the smoothing
+  reaches 10 cells, so its workgroups could be limited to the neighbourhood of the active parts (estimated: up to
+  1 ms per update on base, less on corners, 0.3 to 0.5 ms on deck and footbridge). Not built.
 - Memory is unchanged (2.9 GiB, 4.0 GiB on the footbridge); 1024x512x512 does not fit in 16 GB (dense storage).
 - The guard relies on WGSL's rule that `workgroup_id` and uniform-buffer values are uniform (an early return before
   `workgroupBarrier()` is then allowed). Checked with Dawn's Tint natively and in Chromium; not on other browsers.
