@@ -1,0 +1,49 @@
+grid 64 32 32
+param coarseStart 200
+param coarseOnMove 120
+param coarseAdaptTol 0.0005
+param coarseAdaptMinStart 40
+param coarseAdaptMinMove 20
+param takeoverSharpen 1
+param takeoverScale 1
+param stateEvery 3
+param sparse 1
+param sparseMaxActive 1
+param sparseRebuild 4
+param sparsePeriod 16
+param sparseCalm 1
+param sparseRings 1
+param sparseStay 4
+param sparseRebuildRatio 20
+param gamma 0.35
+param loadPad 0
+param f16Krylov 1
+support 0 0 0 0 1 1
+load 0.92 0.5 0.5 0.06 -1 1
+init
+hash u0000
+steps 100
+hash coarse100
+steps 40
+hash full140
+steps 60
+hash u0200
+load 0.92 0.466667 0.5 0.06 -1 1
+steps 1
+load 0.92 0.433333 0.5 0.06 -1 1
+steps 1
+load 0.92 0.400000 0.5 0.06 -1 1
+steps 1
+load 0.92 0.366667 0.5 0.06 -1 1
+steps 1
+load 0.92 0.333333 0.5 0.06 -1 1
+steps 1
+load 0.92 0.300000 0.5 0.06 -1 1
+steps 1
+hash moved
+steps 60
+hash coarse60
+steps 60
+hash back
+steps 40
+hash end

@@ -328,6 +328,8 @@ EMSCRIPTEN_KEEPALIVE void tp_set_options(int sparse, int coarseStart, double gat
   if (coarseOnMove >= 0) app::demoOptions().coarseOnMove = coarseOnMove;
   if (gateEnergy > 0) app::demoOptions().gateEnergy = gateEnergy;
 }
+// ?adapt=T: the tolerance of the adaptive end of the coarse phases (0: they last ?coarse= / ?move= updates)
+EMSCRIPTEN_KEEPALIVE void tp_set_adapt(double tol) { app::demoOptions().coarseAdaptTol = tol; }
 // ?coarseview=linear: the coarse grid's design is shown interpolated instead of as blocks of 2x2x2 cells
 EMSCRIPTEN_KEEPALIVE void tp_set_coarse_view(int linear) { app::demoOptions().coarseShowLinear = linear != 0; }
 EMSCRIPTEN_KEEPALIVE void tp_init(int ny, int sceneIndex, int readback, int classic, double budget, double maxpix, double manualK) {

@@ -51,6 +51,7 @@ constexpr uint32_t SL_SP_MODE = 200, SL_SP_END = 217;  // slots of shaders/solve
 constexpr uint32_t SL_TAKEOVER = 680;  // 4 slots: f.v, f.v - v.K v, |r|^2 of the interpolated displacement at a takeover
 constexpr size_t MV_WORD = 9, NPARTS_WORD = 19;  // words of the design uniform block that some kernels reuse
 constexpr uint32_t MAX_PARTS = 1024, MAX_IND_SLOTS = 256;
+constexpr uint64_t ADAPT_WINDOW = 20;  // coarse updates between two samples of the coarse objective (coarseAdaptTol)
 constexpr uint64_t IND_STRIDE = 256;  // bytes between the entries of the dispatch table (each is also bound as a uniform block)
 constexpr int CHEB_DEG0 = 1, CHEB_DEGC = 2;  // smoothing sweeps on level 0 / on the coarse levels
 const double SIGMA = 1.4142135623730951 / 6;  // Modica-Mortola surface tension of the double well
@@ -276,6 +277,15 @@ struct Solver::Impl {
   uint64_t coarseIter = 0, coarseDone = 0, coarseTarget = 0;
   bool detour = false, adoptPending = false;  // the coarse grid runs after a move of the controls / is about to
   bool showPending = false;                   // deferShow: phi() does not show the coarse grid's latest update yet
+  // coarseAdaptTol: the end of a coarse phase is decided from the coarse grid's objective, read back every
+  // ADAPT_WINDOW coarse updates. adaptEpoch changes whenever earlier samples stop being comparable (a new phase, a
+  // move of the controls).
+  Readback adaptRb;
+  uint64_t adaptEpoch = 0, adaptEpochAt = 0, adaptIterAt = 0, adaptPrevIter = 0;
+  bool adaptHavePrev = false;
+  int adaptCalm = 0;  // consecutive windows over which the objective stood still
+  double adaptPrevJ = 0;
+  void adaptReset() { adaptEpoch++; adaptHavePrev = false; adaptCalm = 0; }
   std::vector<Support> sceneSupports;
   wgpu::Buffer regUInit, downPadU;
 
@@ -1480,6 +1490,7 @@ struct Solver::Impl {
     c.coarseStart = std::min(o.coarseStart2, o.coarseStart);  // its own opening on a quarter of this resolution
     c.coarseStart2 = 0;
     c.coarseOnMove = 0;
+    c.coarseAdaptTol = 0;
     c.sparse = false;
     c.loadPad = o.loadPad > 0 ? (o.loadPad + 1) / 2 : 0;
     return c;
@@ -1516,6 +1527,7 @@ struct Solver::Impl {
     coarse->init();  // (also when only coarseOnMove needs it: its reference compliance comes from here)
     coarsePhase = o.coarseStart > 0;
     coarseTarget = uint64_t(std::max(0, o.coarseStart));
+    adaptReset();
   }
   // ---------------------------------------------------------------- the coarse grid on a move of the controls
   // Large rearrangements of the design are much cheaper on the half-resolution grid: an update costs a sixth and moves
@@ -1537,7 +1549,13 @@ struct Solver::Impl {
     return true;
   }
   void controlsMoved() {
-    if (coarsePhase) { if (detour) coarseIter = 0; return; }
+    if (coarsePhase) {
+      // (with coarseAdaptTol a move during the opening makes the rest of it a phase after a move: coarseOnMove at most)
+      if (!detour && o.coarseAdaptTol > 0 && o.coarseOnMove > 0) { detour = true; coarseTarget = uint64_t(o.coarseOnMove); }
+      if (detour) { coarseDone += coarseIter; coarseIter = 0; }
+      adaptReset();
+      return;
+    }
     if (o.coarseOnMove > 0 && coarse && phase == InitPhase::Ready && (iter > 0 || coarseDone > 0)) adoptPending = true;
   }
   void encodeAdopt(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
@@ -1596,6 +1614,7 @@ struct Solver::Impl {
     coarsePhase = true; detour = true;
     coarseIter = 0;
     coarseTarget = uint64_t(o.coarseOnMove);
+    adaptReset();
   }
   // the coarse grid's design on this grid: for the takeover (interpolated, with the takeover's sharpening), or for
   // phi() while the coarse grid runs (every coarse cell as eight cells, or interpolated with coarseShowLinear)
@@ -1919,6 +1938,11 @@ struct Solver::Impl {
         if (o.deferShow) showPending = true;
         else encode(enc, {{"show", {opUpPhi(false)}}}, ts);
         coarseIter++;
+        // (the copy is submitted here, before the host submits this update: the sample is the state before it)
+        if (o.coarseAdaptTol > 0 && coarseIter % ADAPT_WINDOW == 0 && !adaptRb.pending()) {
+          adaptRb.request(device, coarse->d_->S, 256 * 4);
+          adaptIterAt = coarseIter; adaptEpochAt = adaptEpoch;
+        }
         return;
       }
       encodeTakeover(enc, ts);
@@ -2076,6 +2100,18 @@ void Solver::update() {
     s.stats.iteration = s.statsIter;
     s.statsSerial++;
   }
+  if (s.adaptRb.take(Sv) && !Sv.empty() && s.adaptEpochAt == s.adaptEpoch && s.coarsePhase && s.coarse) {
+    // coarseAdaptTol: the coarse phase ends when the coarse grid's objective has changed by less than that fraction
+    // between two samples (ADAPT_WINDOW updates apart, the gate open at both), not before the phase's minimum length
+    const double J = (double(Sv[SL_STATS]) + double(Sv[SL_STATS + 1])) / s.coarse->referenceCompliance() + double(Sv[SL_STATS + 3]) + double(Sv[SL_STATS + 4]);
+    const bool valid = Sv[161] < 0.5f && std::isfinite(J) && J > 0;
+    // (two windows in a row: the estimate of J carries the state's error, which swings while the design still moves)
+    const bool still = valid && s.adaptHavePrev && s.adaptIterAt - s.adaptPrevIter == ADAPT_WINDOW && std::abs(s.adaptPrevJ - J) < s.o.coarseAdaptTol * J;
+    s.adaptCalm = still ? s.adaptCalm + 1 : 0;
+    const uint64_t least = uint64_t(std::max(0, s.detour ? s.o.coarseAdaptMinMove : s.o.coarseAdaptMinStart));
+    if (s.adaptCalm >= 2 && s.adaptIterAt >= least) s.coarseTarget = std::min(s.coarseTarget, s.coarseIter);
+    s.adaptHavePrev = valid; s.adaptPrevJ = J; s.adaptPrevIter = s.adaptIterAt;
+  }
   if (s.coarse) {  // while the coarse grid runs the opening, the statistics are its statistics
     const uint64_t before = s.coarse->statsSerial();
     s.coarse->update();
@@ -2092,6 +2128,7 @@ bool Solver::ready() const { return d_->phase == Impl::InitPhase::Ready && (!d_-
 void Solver::encodeStep(const wgpu::CommandEncoder& encoder, const PassTimestamps& ts) { d_->encodeStep(encoder, ts); }
 uint64_t Solver::iteration() const { return d_->coarsePhase ? d_->coarseDone + d_->coarseIter + d_->iter : d_->coarseDone + d_->iter; }
 bool Solver::onCoarseGrid() const { return d_->coarsePhase; }
+bool Solver::pendingDecision() const { return d_->adaptRb.pending(); }
 
 void Solver::requestStats() {
   Impl& s = *d_;

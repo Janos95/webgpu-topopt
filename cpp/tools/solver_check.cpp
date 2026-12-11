@@ -46,6 +46,7 @@ int main(int argc, char** argv) {
         solver->encodeStep(enc);
         wgpu::CommandBuffer cb = enc.Finish();
         gpu.device.GetQueue().Submit(1, &cb);
+        app::settleDecisions(gpu, *solver);
       }
     };
     std::ifstream in(argv[1]);
@@ -81,6 +82,9 @@ int main(int argc, char** argv) {
         else if (k == "coarseVoidStrip") params.coarseVoidStrip = v;
         else if (k == "guardedDispatch") params.guardedDispatch = v != 0;
         else if (k == "sparseStay") params.sparseStay = v;
+        else if (k == "coarseAdaptTol") params.coarseAdaptTol = v;
+        else if (k == "coarseAdaptMinStart") params.coarseAdaptMinStart = int(v);
+        else if (k == "coarseAdaptMinMove") params.coarseAdaptMinMove = int(v);
         else if (k == "sparseCoarseMasks") params.sparseCoarseMasks = int(v);
         else if (k == "sparseRebuildRatio") params.sparseRebuildRatio = v;
         else if (k == "stateEvery") params.stateEvery = int(v);

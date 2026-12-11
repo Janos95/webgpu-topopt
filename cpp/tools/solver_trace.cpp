@@ -81,7 +81,7 @@ struct FootbridgeScript {
   }
 };
 
-struct Row { double ms = 1e30; bool closed = false, design = false, sparse = false; double J = 0, C = 0, vol = 0, per = 0, volFrac = 0, gate = 0, active = 1, voidErr = 0, step = 0, scale = 0; bool coarse = false, skip = false; };
+struct Row { double ms = 1e30; bool closed = false, design = false, sparse = false; double J = 0, C = 0, vol = 0, per = 0, volFrac = 0, gate = 0, active = 1, voidErr = 0, step = 0, scale = 0, dpred = 0; bool coarse = false, skip = false; };
 
 }  // namespace
 
@@ -141,7 +141,7 @@ int main(int argc, char** argv) {
       params.sparse = true; params.coarseStart = 100; params.coarseStart2 = 0; params.coarseOnMove = 0;
       params.takeoverSharpen = 0; params.takeoverScale = false; params.coarseVoidStrip = 0; params.deferShow = false;
       params.sparsePeriod = lib.sparsePeriod; params.sparseRebuild = lib.sparseRebuild; params.sparseCalm = lib.sparseCalm;
-      params.stateEvery = 1; params.sparseStay = 0; params.sparseRings = lib.sparseRings; params.sparseRebuildRatio = 0;
+      params.stateEvery = 1; params.sparseStay = 0; params.sparseRings = lib.sparseRings; params.sparseRebuildRatio = 0; params.coarseAdaptTol = 0;
     }
     int deckThick = 0;
     double hrFrac = 0, hrHeight = 0;
@@ -158,6 +158,9 @@ int main(int argc, char** argv) {
       else if (name == "coarseVoidStrip") params.coarseVoidStrip = v;
       else if (name == "guardedDispatch") params.guardedDispatch = v != 0;
       else if (name == "sparseStay") params.sparseStay = v;
+      else if (name == "coarseAdaptTol") params.coarseAdaptTol = v;
+      else if (name == "coarseAdaptMinStart") params.coarseAdaptMinStart = int(v);
+      else if (name == "coarseAdaptMinMove") params.coarseAdaptMinMove = int(v);
       else if (name == "sparseCoarseMasks") params.sparseCoarseMasks = int(v);
       else if (name == "sparseRebuildRatio") params.sparseRebuildRatio = v;
       else if (name == "coarseStart2") params.coarseStart2 = int(v);
@@ -220,7 +223,7 @@ int main(int argc, char** argv) {
           // from here on the design stays as it is (a gate that never opens): the rows show the state solver alone,
           // J = the energy estimate of the objective, which rises to the frozen design's J as the state converges
           topopt::SolverParams frozen = params;
-          frozen.gateEnergy = 1e-30; frozen.sparse = false;
+          frozen.gateEnergy = 1e-30; frozen.sparse = false; frozen.coarseAdaptTol = 0;
           solver->setParams(frozen);
         }
         if (sc->footbridge) {
@@ -252,6 +255,7 @@ int main(int argc, char** argv) {
         fl.mapped = fl.buf.MapAsync(wgpu::MapMode::Read, 0, kFlightBytes, wgpu::CallbackMode::WaitAnyOnly,
                                     [ok](wgpu::MapAsyncStatus st, wgpu::StringView) { *ok = st == wgpu::MapAsyncStatus::Success; });
         pending.push_back({u, w, solver->onCoarseGrid(), act.referenceCompliance(), double(act.grid().cells())});
+        app::settleDecisions(gpu, *solver);  // (coarseAdaptTol: the session is the same in every run)
         const bool last = u + 1 == a.updates;
         while (!pending.empty() && (last || pending.size() >= ring.size())) {
           const Pending pe = pending.front();
@@ -281,6 +285,8 @@ int main(int argc, char** argv) {
           r.voidErr = params.gateEnergy * fv > 0 ? double(S[204]) / (params.gateEnergy * fv) : 0;
           r.step = S[262]; r.scale = S[126];  // the design step taken (trial length times scale) and the scale after it
           r.skip = S[212] > 0.5;              // the update had no state step
+          // what the design step's surrogate promised for the step it took, relative to J (0: no step)
+          r.dpred = S[261] >= 0 && r.J > 0 ? -double(std::min(std::min(S[256], S[257]), std::min(S[258], S[259]))) / r.J : 0;
         }
       }
       gpu.waitIdle();
@@ -288,12 +294,12 @@ int main(int argc, char** argv) {
     }
     if (!a.out.empty()) {
       std::ofstream f(a.out);
-      f << "u\tms\tclosed\tdesign\tJ\tC\tvol\tper\tvolFrac\tgate\tsparse\tactive\tvoidErr\tstep\tscale\tcoarse\tskip\n";
-      char line[320];
+      f << "u\tms\tclosed\tdesign\tJ\tC\tvol\tper\tvolFrac\tgate\tsparse\tactive\tvoidErr\tstep\tscale\tcoarse\tskip\tdpred\n";
+      char line[360];
       for (size_t u = 0; u < rows.size(); u++) {
         const Row& r = rows[u];
-        std::snprintf(line, sizeof line, "%zu\t%.4f\t%d\t%d\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.4g\t%d\t%.4f\t%.4g\t%.4g\t%.4g\t%d\t%d\n", u, r.ms, int(r.closed), int(r.design), r.J,
-                      r.C, r.vol, r.per, r.volFrac, r.gate, int(r.sparse), r.active, r.voidErr, r.step, r.scale, int(r.coarse), int(r.skip));
+        std::snprintf(line, sizeof line, "%zu\t%.4f\t%d\t%d\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.4g\t%d\t%.4f\t%.4g\t%.4g\t%.4g\t%d\t%d\t%.4g\n", u, r.ms, int(r.closed), int(r.design), r.J,
+                      r.C, r.vol, r.per, r.volFrac, r.gate, int(r.sparse), r.active, r.voidErr, r.step, r.scale, int(r.coarse), int(r.skip), r.dpred);
         f << line;
       }
     }
@@ -323,7 +329,7 @@ int main(int argc, char** argv) {
       // the objective of the final design with a converged state: the design is frozen (a gate that never opens)
       // and the state gets `settle` more updates of two steps each
       topopt::SolverParams frozen = params;
-      frozen.gateEnergy = 1e-30; frozen.sparse = false;
+      frozen.gateEnergy = 1e-30; frozen.sparse = false; frozen.coarseAdaptTol = 0;
       solver->setParams(frozen);
       for (int u = 0; u < a.settle; u++) {
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();

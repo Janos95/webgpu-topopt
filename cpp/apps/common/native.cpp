@@ -177,6 +177,14 @@ std::vector<double> GpuTimer::readMs() const {
   return ms;
 }
 
+void settleDecisions(const Gpu& gpu, topopt::Solver& solver) {
+  while (solver.pendingDecision()) {
+    gpu.waitIdle();
+    gpu.instance.ProcessEvents();
+    solver.update();
+  }
+}
+
 void runUntilReady(const Gpu& gpu, topopt::Solver& solver) {
   while (!solver.ready()) {
     gpu.waitIdle();

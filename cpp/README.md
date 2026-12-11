@@ -100,6 +100,16 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   the half-resolution grid takes the current design (the mean of 2x2x2 cells; under prescribed material the design
   that it covers) and the displacement at its nodes, follows the moves, and runs until N updates have passed without
   a further move. Then the full grid takes over exactly as after the opening.
+- `coarseAdaptTol = T`: how long the coarse grid keeps finding better layouts differs from scene to scene and from
+  move to move (at 512x256x256: about 340 updates in the opening of the cantilever, 160 on the footbridge, 60 to 80
+  after a small move of a handle, more than 300 after the deck's load is dragged to half height). With
+  `coarseAdaptTol` a coarse phase ends when the coarse grid's objective has changed by less than T (relative) over
+  20 of its updates, twice in a row and with an open gate at the samples, but not before `coarseAdaptMinStart`
+  updates of the opening or `coarseAdaptMinMove` updates after the last move; `coarseStart` and `coarseOnMove` are
+  then the longest phases, and a move during the opening turns the rest of it into a phase after a move. The
+  objective is read back every 20 coarse updates (asynchronously: the solver takes the result in `update()`, a few
+  updates later). A host whose sessions must be reproducible waits for it after every update
+  (`Solver::pendingDecision()`, `app::settleDecisions` in the tools).
 - `takeoverSharpen`, `takeoverScale`: how the full grid starts at a takeover. An interface of the coarse grid is
   twice as wide in fine cells as the fine grid's own; its equilibrium profile is logistic, so the pointwise map
   p -> p^2 / (p^2 + (1 - p)^2) narrows it to the fine width at its place (`takeoverSharpen = 1`). The interpolated
@@ -161,7 +171,8 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   the displacement has 426,000 workgroups and cost 0.2 ms switched off.) Every kernel carries the guard, so that
   each has one pipeline; kernels that nothing switches bind an entry larger than any dispatch.
   `guardedDispatch = false` gives the indirect dispatches back.
-- The demos run the opening as 200 updates at half the resolution, `coarseOnMove = 200`, both takeover options,
+- The demos run with `coarseAdaptTol = 5e-4` (opening: 100 to `coarseStart = 400` updates at half the resolution;
+  after a move: 60 to `coarseOnMove = 300`), both takeover options,
   `coarseVoidStrip = 4`, `stateEvery = 3`, `sparseStay = 4`, `sparseRebuildRatio = 20`, and
   looser sparse settings than the library's defaults (`sparsePeriod = 16`, `sparseRebuild = 4`, `sparseCalm = 1`,
   `sparseRings = 1`):

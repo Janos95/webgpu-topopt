@@ -241,6 +241,7 @@ int main(int argc, char** argv) {
         enc.ResolveQuerySet(qs, 0, 4, qResolve, 0);
         wgpu::CommandBuffer cb = enc.Finish();
         gpu.device.GetQueue().Submit(1, &cb);
+        app::settleDecisions(gpu, solver);  // (the frames must come out the same in every run)
         const std::vector<int64_t> t = gpu.readAs<int64_t>(qResolve, 0, 4);
         FrameTiming tm;
         tm.ctrlMs = st.ctrlChanged ? double(t[1] - t[0]) / 1e6 : 0;

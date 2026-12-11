@@ -218,6 +218,7 @@ int main(int argc, char** argv) {
         timer.end(enc);
         timer.resolve(enc);
         submit(gpu, enc);
+        app::settleDecisions(gpu, solver);
         afterFrame(u, timer.available() ? timer.readMs()[0] : 0.0);
       }
     };

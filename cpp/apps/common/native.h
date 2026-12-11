@@ -71,6 +71,9 @@ class GpuTimer {
   wgpu::Buffer resolve_, read_;
 };
 
+// blocks until the solver has taken a readback that decides the end of a coarse phase (Solver::pendingDecision): for
+// tools whose sessions must be reproducible; call after submitting an update
+void settleDecisions(const Gpu& gpu, topopt::Solver& solver);
 // blocks until solver.init() has finished
 void runUntilReady(const Gpu& gpu, topopt::Solver& solver);
 // blocking Solver::requestStats

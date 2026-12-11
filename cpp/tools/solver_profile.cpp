@@ -151,6 +151,7 @@ int main(int argc, char** argv) {
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
         solver.encodeStep(enc);
         submit(gpu, enc);
+        app::settleDecisions(gpu, solver);
         u++;
         if (u % 16 == 0) gpu.waitIdle();
       }

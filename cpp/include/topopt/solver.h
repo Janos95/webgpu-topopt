@@ -116,6 +116,13 @@ struct SolverParams {
   // While a coarse grid runs, every update is followed by a pass that writes its design into phi() (each coarse cell
   // as eight cells). deferShow leaves that pass to encodeShow(), which a host calls once before it draws: several
   // coarse updates per frame then cost one such pass.
+  // Adaptive length of the coarse phases (0: off, they last coarseStart / coarseOnMove updates). With coarseAdaptTol
+  // a coarse phase ends as soon as the coarse grid's objective has changed by less than this fraction over 20 of its
+  // updates (with an open gate at both ends), but not before coarseAdaptMinStart updates of the opening or
+  // coarseAdaptMinMove updates after the last move of the controls; coarseStart and coarseOnMove are then the longest
+  // such phases. The objective is read back every 20 coarse updates; see pendingDecision().
+  double coarseAdaptTol = 0;
+  int coarseAdaptMinStart = 100, coarseAdaptMinMove = 60;
   bool deferShow = false;
   // What phi() holds while a coarse grid runs: every coarse cell as its eight cells (false), or the coarse design
   // interpolated trilinearly between the coarse cell centres (true: the same field without the steps of the cells;
@@ -215,6 +222,11 @@ class Solver {
   uint64_t iteration() const;  // updates encoded since init
   // true while the updates run on a coarser grid (coarseStart, coarseOnMove): stats() and phi() are that grid's then
   bool onCoarseGrid() const;
+  // coarseAdaptTol: true while a readback that may end the coarse phase is in flight (update() takes it once it has
+  // arrived). A host that needs reproducible sessions waits for it before it encodes the next update:
+  //   while (solver.pendingDecision()) { <wait for the GPU, process events>; solver.update(); }
+  // Other hosts just call update() once per frame; the phase then ends a few updates later.
+  bool pendingDecision() const;
   // the solver whose grid is running: this one, or (recursively) its coarse grid's. For tools that read that grid's
   // scalar slots and reference compliance directly.
   const Solver& activeSolver() const;
