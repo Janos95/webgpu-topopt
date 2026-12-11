@@ -454,6 +454,12 @@ moves, which are 76 and 116 updates apart in the script.
   gradient 0.40 ms (0.55 before point 13) and its smoothing 0.84 ms (1.35 before point 10), the rest of the design
   step 0.78 ms on the active tiles. What is left to take is on the full grid's active tiles themselves: their unit
   is 16 cells, while the bricks that hold material are 4.
+- Points 10, 13 and 14 pay on large grids only. Measured with the hand-in build against itself with
+  `--set sparseBlurMask=0` (which switches the three off): at 512x256x256 the sessions take 18 / 8 / 5 / 7% less GPU
+  time with them (base / corners / deck / footbridge), at 384x192x192 4 / 2 / 1 / 2% less, at 256x128x128 1 to 4%
+  more (their bookkeeping is a few small kernels per update, and an update costs about 1 ms there). The results are
+  the same in all these runs (every trace column but the time, and the final designs, also at 192x96x96). I left
+  them on at every size: the fingerprint cases, which are small grids, would not cover them otherwise.
 - Memory is unchanged (2.9 GiB, 4.0 GiB on the footbridge); 1024x512x512 does not fit in 16 GB (dense storage).
 - The guard relies on WGSL's rule that `workgroup_id` and uniform-buffer values are uniform (an early return before
   `workgroupBarrier()` is then allowed). Checked with Dawn's Tint natively and in Chromium; not on other browsers.
