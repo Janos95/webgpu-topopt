@@ -88,6 +88,7 @@ spmode
 redvoid
 zerou
 copyu
+copyb
 stctrl SPARSE=1
 matres F16_X=0 F16_Z=1 JAC0=1 LOAD=L MODE=resid SPARSE=1
 matres F16_X=0 F16_Z=0 JAC0=1 LOAD=L MODE=resid SPARSE=1

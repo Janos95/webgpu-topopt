@@ -965,6 +965,16 @@ struct Solver::Impl {
   Op opCopyWords(const wgpu::Buffer& Y, const wgpu::Buffer& X, uint64_t words) {
     return opThreads("copyu", 0, {}, {U(double(words)), U(0), U(0), U(0)}, {{1, Y}, {2, X}}, words);
   }
+  // the same with few workgroups (16 elements of 16 bytes per thread; the buffers' sizes are multiples of 16 bytes):
+  // for copies that are switched on the GPU (see copyb.wgsl)
+  Op opCopyBlocks(const wgpu::Buffer& Y, const wgpu::Buffer& X, uint64_t words) {
+    const uint64_t n4 = (words + 3) / 4, per = 16;
+    const uint64_t nwg = std::max<uint64_t>(1, (n4 + 256 * per - 1) / (256 * per));
+    const uint32_t wx = uint32_t(std::min<uint64_t>(nwg, 32768)), wy = ceilDiv(nwg, wx);
+    Op op = op3D("copyb", 0, {}, {U(double(n4)), U(double(per)), U(0), U(0)}, {{1, Y}, {2, X}}, wx, wy, 1);
+    op.bytes = 2 * words * 4;
+    return op;
+  }
 
   // ---------------------------------------------------------------- uniform words
   Words gridWords(const Level& lv) const {
@@ -1753,7 +1763,7 @@ struct Solver::Impl {
     if (sp) {
       // after a dense update the two displacement buffers agree, so that sparse updates can leave tiles alone;
       // and the active set of this state step is remembered (tiles that leave it are written once more)
-      pr.state.push_back(wrapInd(vec("copy", vIn, vOut, levels[0].nVec), IND_SYNC));
+      pr.state.push_back(wrapInd(opCopyBlocks(vIn, vOut, levels[0].nVec), IND_SYNC));
       pr.state.push_back(opCopyWords(Dlast, Db, uint64_t(wpr) * nby * nbz));
     }
     // stats: the control kernel opens or closes the design groups; objective sums when no design step computes them
@@ -1793,7 +1803,7 @@ struct Solver::Impl {
         pr.design.push_back(wrapInd(fin[0], IND_DESIGN));
         pr.design.push_back(wrapInd(opSelectRelaxInterp(dY, sb), IND_STEP_DENSE));
         pr.design.push_back(wrapList(opSelectRelaxInterp(dY, sb, true), IND_STEP_SPARSE, tDesign));
-        pr.design.push_back(wrapInd(vec("copy", phi, phiR, N), IND_STEP_DENSE));
+        pr.design.push_back(wrapInd(opCopyBlocks(phi, phiR, N), IND_STEP_DENSE));
         pr.design.push_back(wrapList(op3D("tcopyc", 0, {{"SPARSE", "1"}}, {U(g.nx), U(g.ny), U(g.nz), U(double(N))}, {{1, phi}, {2, phiR}}, 1, 1, 1,
                                           {{11, tDesign.list}}),
                                      IND_STEP_SPARSE, tDesign));

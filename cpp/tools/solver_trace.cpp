@@ -3,6 +3,9 @@
 //   topopt_solver_trace [--scene base|corners|deck|footbridge] [--n N] [--updates U] [--runs R] [--out FILE.tsv]
 //                       [--drag U0:U1:CY] [--no-script] [--gate G] [--f16 0|1] [--k K] [--dump-phi FILE] [--png FILE]
 //                       [--sparse 0|1] [--rings R] [--period P] [--void-tol T] [--calm C] [--settle N]
+//                       [--baseline] [--set name=value] [--freeze-at U] [--window W]
+// --baseline: the update scheme of the demos at 2beff76 (sparse, 100 coarse updates at the start, library defaults
+// otherwise) with this build's dispatches and readback.
 // Sessions: the footbridge runs the control part of the recorder's choreography (two spline points dragged, then the
 // clearance box; 950 updates); the other scenes run 700 updates and move the load between updates 350 and 362
 // (deck: down to half height; base, corners: to y = 0.3). --k K: K updates per recorded step (one encoder);
@@ -40,7 +43,7 @@ struct Args {
   double calm = -1;
   int coarseStart = -1, freezeAt = -1;
   double dragCy = 0.5, gate = -1, voidTol = -1;
-  bool script = true;
+  bool script = true, baseline = false;
   std::vector<std::pair<std::string, double>> sets;  // --set name=value: solver parameters by name
 };
 
@@ -94,6 +97,7 @@ int main(int argc, char** argv) {
     else if (k == "--out") a.out = next();
     else if (k == "--drag") { if (std::sscanf(next(), "%d:%d:%lf", &a.dragFrom, &a.dragTo, &a.dragCy) != 3) { std::fprintf(stderr, "--drag U0:U1:CY\n"); return 2; } }
     else if (k == "--no-script") a.script = false;
+    else if (k == "--baseline") a.baseline = true;
     else if (k == "--gate") a.gate = std::atof(next());
     else if (k == "--f16") a.f16 = std::atoi(next());
     else if (k == "--settle") a.settle = std::atoi(next());
@@ -129,6 +133,16 @@ int main(int argc, char** argv) {
     if (a.calm >= 0) params.sparseCalm = a.calm;
     if (a.coarseStart >= 0) { params.coarseStart = a.coarseStart; params.coarseStart2 = std::min(params.coarseStart2, params.coarseStart); }
     if (a.gate > 0) params.gateEnergy = a.gate;
+    if (a.baseline) {
+      // the demos' configuration at 2beff76 (the contest's baseline), run with this build's dispatches and readback:
+      // what the changes of the update scheme are worth apart from those. --set guardedDispatch=0 adds the indirect
+      // dispatches back.
+      const topopt::SolverParams lib;
+      params.sparse = true; params.coarseStart = 100; params.coarseStart2 = 0; params.coarseOnMove = 0;
+      params.takeoverSharpen = 0; params.takeoverScale = false; params.coarseVoidStrip = 0; params.deferShow = false;
+      params.sparsePeriod = lib.sparsePeriod; params.sparseRebuild = lib.sparseRebuild; params.sparseCalm = lib.sparseCalm;
+      params.stateEvery = 1; params.sparseStay = 0;
+    }
     int deckThick = 0;
     double hrFrac = 0, hrHeight = 0;
     for (const auto& [name, v] : a.sets) {

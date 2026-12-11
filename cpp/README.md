@@ -134,8 +134,12 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   16 ms of GPU work, and a GPU that waits lowers its clocks. With `guardedDispatch` such a kernel is dispatched
   directly at its full size with the table entry bound as a uniform block, and workgroups beyond that entry return
   at once (the guard is added to the kernel's text mechanically; `num_workgroups` becomes the entry). The same
-  workgroups do the same work, so all fingerprints are unchanged; the empty workgroups cost about 0.5 ms of GPU
-  time per update at 512x256x256. `guardedDispatch = false` gives the indirect dispatches back.
+  workgroups do the same work, so all fingerprints are unchanged. What a switched-off kernel still costs is the
+  launch of its workgroups, about 0.5 ns each: 0.2 ms of GPU time per update at 512x256x256. (The two copies that
+  are switched this way use the kernel `copyb`, which moves 256 bytes per thread: a copy of one word per thread over
+  the displacement has 426,000 workgroups and cost 0.2 ms switched off.) Every kernel carries the guard, so that
+  each has one pipeline; kernels that nothing switches bind an entry larger than any dispatch.
+  `guardedDispatch = false` gives the indirect dispatches back.
 - The demos run the opening as 200 updates at half the resolution, `coarseOnMove = 100`, both takeover options,
   `coarseVoidStrip = 4`, `stateEvery = 3`, `sparseStay = 4`, and
   looser sparse settings than the library's defaults (`sparsePeriod = 16`, `sparseRebuild = 4`, `sparseCalm = 1`):
