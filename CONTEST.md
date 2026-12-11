@@ -20,6 +20,10 @@ Measured on the local RTX 4070 Ti SUPER at 512x256x256, baseline = 2beff76 with 
 the entry's 18 / 21 / 25 / 27 s; the per-session figures of the baseline are estimates from those, the entry's are
 measured by the tool.)
 
+Designs: the same topologies as the baseline on base, corners and footbridge, and on all four scenes at the end of
+the opening. The deck's layout after its load drag differs (unequal arches instead of two equal ones, at a lower
+objective); see the stills under "Measurements" and the setting that avoids it.
+
 Two things are behind this, and they are independent:
 
 **A. Where the work is done** (the update scheme): large rearrangements of the design run on the half-resolution
