@@ -48,7 +48,7 @@ struct Args {
                "  --profile                     GPU ms per solver phase and renderer stage at the end\n"
                "  --sparse 0|1                  sparse updates while the state is calm (default 1)\n"
                "  --coarse-start N              the first N updates at half the resolution (default 100; 0: off)\n"
-               "  --gate G                      relative energy error of the state below which the design moves (default 1e-3)\n"
+               "  --gate G                      relative energy error of the state below which the design moves (default 1e-2)\n"
                "  --png FILE                    still of the final design\n"
                "  --video FILE [--fps F] [--realtime] [--timing-runs R] [--orbit] [--ffmpeg PATH]\n"
                "  --size WxH                    image size (default 1280x720)   --look studio|classic\n");
@@ -75,7 +75,7 @@ Args parse(int argc, char** argv) {
     else if (k == "--profile") a.profile = true;
     else if (k == "--sparse") app::demoOptions().sparse = std::atoi(next(i)) != 0;
     else if (k == "--coarse-start") app::demoOptions().coarseStart = std::atoi(next(i));
-    else if (k == "--gate") app::demoOptions().gateEnergy = std::atof(next(i));
+    else if (k == "--gate") { const double gate = std::atof(next(i)); if (gate > 0) app::demoOptions().gateEnergy = gate; }
     else if (k == "--png") a.png = next(i);
     else if (k == "--video") a.video = next(i);
     else if (k == "--fps") a.fps = std::atoi(next(i));

@@ -56,7 +56,10 @@ inline const Scene* findScene(const std::string& key) {
 struct DemoOptions {
   bool sparse = true;     // sparse updates while the state is calm (SolverParams::sparse)
   int coarseStart = 100;  // updates of the opening that run at half the resolution (SolverParams::coarseStart)
-  double gateEnergy = 0;  // > 0: the state accuracy below which the design moves (SolverParams::gateEnergy, default 1e-3)
+  // The design moves while the relative energy error of the state is below this (SolverParams::gateEnergy). The
+  // library's default is 1e-3; the demos take 1e-2: fewer updates in which the design waits for the state after a
+  // step or a move of the load, and the designs it settles into are equivalent.
+  double gateEnergy = 1e-2;
 };
 inline DemoOptions& demoOptions() { static DemoOptions o; return o; }
 
@@ -65,7 +68,7 @@ inline DemoOptions& demoOptions() { static DemoOptions o; return o; }
 inline topopt::SolverParams solverParams(const Scene& sc, topopt::SolverParams p = {}) {
   p.gamma = sc.gamma; p.volPenalty = sc.volPenalty; p.loadPad = sc.loadPad; p.f16Krylov = !sc.footbridge;
   p.sparse = demoOptions().sparse; p.coarseStart = demoOptions().coarseStart;
-  if (demoOptions().gateEnergy > 0) p.gateEnergy = demoOptions().gateEnergy;
+  p.gateEnergy = demoOptions().gateEnergy;
   return p;
 }
 

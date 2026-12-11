@@ -9,7 +9,7 @@
 //                 [--platform x11|wayland]   window system (default: GLFW's choice)
 //                 [--present fifo|mailbox|immediate]   fifo (default) waits for the display's refresh
 //                 [--sparse 0|1] [--coarse-start N]    sparse updates (default 1); the first N updates at half the resolution (default 100)
-//                 [--gate G]             relative energy error of the state below which the design moves (default 1e-3)
+//                 [--gate G]             relative energy error of the state below which the design moves (default 1e-2)
 //
 // Every frame shows the optimizer's current iterate. Updates per frame follow the page's scheduler: at least one, more
 // only while the frame's GPU time (timestamp queries) stays within the budget.
@@ -78,7 +78,7 @@ Args parse(int argc, char** argv) {
     else if (k == "--report") a.report = std::atof(next());
     else if (k == "--sparse") app::demoOptions().sparse = std::atoi(next()) != 0;
     else if (k == "--coarse-start") app::demoOptions().coarseStart = std::atoi(next());
-    else if (k == "--gate") app::demoOptions().gateEnergy = std::atof(next());
+    else if (k == "--gate") { const double gate = std::atof(next()); if (gate > 0) app::demoOptions().gateEnergy = gate; }
     else if (k == "--selftest") a.selftest = true;
     else if (k == "--platform") a.platform = next();
     else if (k == "--present") a.present = next();

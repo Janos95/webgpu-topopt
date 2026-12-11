@@ -75,7 +75,8 @@ it is in the library.
 ### Sparse updates and the coarse-to-fine start
 
 Two options of `SolverParams` shorten the way to a design without changing its equations. Both are off by default in
-the library and on in the demos (`apps/common/scenes.h`).
+the library and on in the demos (`apps/common/scenes.h`). The demos also let the design move at a relative energy
+error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which the fingerprints of `tests/` use).
 
 - `sparse`: once a design has formed, most of the grid is void, and an update streams over all of it. With `sparse`,
   an update whose state is calm (energy error below `sparseCalm` times the gate's tolerance, gate open) runs the
