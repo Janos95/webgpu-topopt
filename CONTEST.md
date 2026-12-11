@@ -349,10 +349,10 @@ moves, which are 76 and 116 updates apart in the script.
   active parts, the dense refresh at every sixteenth CG step and the skipped state steps. `cpp/README.md` documents
   every new option.
 - Stress sessions of `topopt_solver_trace` (drags of 10 to 390 updates during the opening, across a hand-back,
-  right after one): no non-finite J, at most 6 closed-gate full-grid updates in a row, designs recover.
+  right after one): no non-finite J, at most 16 closed-gate full-grid updates in a row, designs recover.
 - `scratch/fable/contest/soak.mjs` (the page in headless Chromium: random drags of the load, the spline handles
-  and the clearance box and scene switches; nine runs with 312 actions in all, the last two with the hand-in build,
-  at 256x128x128 and 512x256x256): the updates always advance, J stays
+  and the clearance box and scene switches; eleven runs with 402 actions in all, the last four with the hand-in
+  build, at 256x128x128, 384x192x192 and 512x256x256): the updates always advance, J stays
   finite, 56 to 62 frames/s, console clean. `page_check.mjs` also passes at 256 and with `?sparse=0`,
   `?coarse=0&move=0` and `?coarseview=linear`.
 - `cpp/tools/build_web.sh --check`: up to date. `node cpp/tests/page_check.mjs 128`: passed.
