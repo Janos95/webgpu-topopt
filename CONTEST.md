@@ -6,15 +6,16 @@ Measured on the local RTX 4070 Ti SUPER at 512x256x256, baseline = 2beff76 with 
 
 | | base | corners | deck | footbridge |
 | --- | --- | --- | --- | --- |
-| scripted session, GPU s (minimum of 3 rounds) | 6.96 -> 3.01 (x2.32) | 8.61 -> 3.94 (x2.19) | 10.67 -> 5.36 (x1.99) | 17.99 -> 5.89 (x3.05) |
-| the same session, wall-clock s | about 24 -> 3.1 | about 25 -> 4.0 | about 26 -> 5.5 | about 38 -> 6.0 |
-| ms/update during the scripted drags | 27.5 -> 4.6 | 26.0 -> 4.2 | 27.4 -> 4.5 | 29.8 -> 4.5 |
-| settled J (150 more state updates) | 5.6781 -> 5.6507 | 4.7114 -> 4.6970 | 4.4168 -> 4.3178 | 4.5079 -> 4.4993 |
-| page, headless Chromium: updates/s on the full grid | | 24 -> 60 to 100 | | 24 -> 60 |
-| page: frames/s | | 24 to 27 -> 56 to 60 | | 24 to 31 -> 56 to 62 |
+| scripted session, GPU s (minimum of 3 rounds) | 7.20 -> 2.91 (x2.47) | 8.64 -> 3.63 (x2.38) | 10.71 -> 5.30 (x2.02) | 17.99 -> 5.64 (x3.19) |
+| the same session, wall-clock s | about 24 -> 3.0 | about 25 -> 3.7 | about 26 -> 5.4 | about 38 -> 5.8 |
+| ms/update during the scripted drags | 27.6 -> 4.6 | 26.0 -> 4.3 | 27.4 -> 4.5 | 29.8 -> 4.8 |
+| ms/update in quiet phases | 10.6 -> 5.2 | 12.2 -> 6.4 | 12.8 -> 10.3 | 13.9 -> 10.3 |
+| settled J (150 more state updates) | 5.6781 -> 5.6507 | 4.7114 -> 4.6940 | 4.4168 -> 4.3161 | 4.5079 -> 4.4985 |
+| page, headless Chromium: updates/s on the full grid | | 24 -> 74 to 118 | | 24 -> 56 to 74 |
+| page: frames/s | | 24 to 27 -> 60 | | 24 to 31 -> 60 |
 
-(Wall-clock of the baseline: its whole run of three sessions with start-up and settling took 81 / 83 / 85 / 124 s,
-the entry's 18 / 22 / 25 / 28 s; the per-session figures of the baseline are estimates from those, the entry's are
+(Wall-clock of the baseline: its whole run of three sessions with start-up and settling took 82 / 83 / 85 / 124 s,
+the entry's 18 / 21 / 25 / 27 s; the per-session figures of the baseline are estimates from those, the entry's are
 measured by the tool.)
 
 Two things are behind this, and they are independent:
@@ -49,8 +50,9 @@ scheme with the entry's dispatches, to separate A from B (table under "Measureme
    p -> p^2 / (p^2 + (1 - p)^2)), and the interpolated displacement is scaled along itself to its energy minimum
    (f.v / v.Kv, one statistics pass).
 4. **Looser sparse updates on the full grid** (demos: dense refresh every 16th state step instead of every 8th,
-   active set rebuilt after every 4th sparse update, sparse whenever the gate is open): safe now because the full
-   grid no longer sees large moves.
+   active set rebuilt after every 4th sparse update, sparse whenever the gate is open, and an active set that
+   reaches one brick of 4 cells beyond the bricks with material instead of two): safe now because the full grid no
+   longer sees large moves. The active tiles are 19 / 29 / 39 / 32% of the grid instead of 22 / 36 / 45 / 38%.
 5. **No state step where the state is far more accurate than needed** (`stateEvery`, demos: 3). A sparse update
    whose last measured energy error is below a twentieth of the gate's tolerance takes the design step alone (with
    the element energies of the unchanged displacement in the new stiffness); at most two updates in a row do so. On
@@ -121,22 +123,26 @@ cpp/build/ref/apps/topopt_solver_trace --scene footbridge --n 256 --runs 3 --set
 ## Measurements
 
 All on the local RTX 4070 Ti SUPER (NVIDIA 595.71), Dawn v20260911 (`cpp/build/ref`), 512x256x256, minima over three
-rounds, entry = 8c21578. Baseline = 2beff76 binary with `--sparse 1 --coarse-start 100`. Tables from
-`scratch/fable/contest/report.py fin/base fin/entry` (the tsv files and logs are in `scratch/fable/contest/fin/`).
+rounds, entry = 83593b5 (the hand-in commit differs from it in documentation and in an option that is off).
+Baseline = 2beff76 binary with `--sparse 1 --coarse-start 100`. Tables from
+`scratch/fable/contest/report.py fin2/base fin2/entry` (the tsv files and logs are in `scratch/fable/contest/fin2/`).
 
 | | base | corners | deck | footbridge |
 | --- | --- | --- | --- | --- |
-| session, GPU s: baseline -> entry | 6.96 -> 3.01 (x2.32) | 8.61 -> 3.94 (x2.19) | 10.67 -> 5.36 (x1.99) | 17.99 -> 5.89 (x3.05) |
-| 2beff76 scheme with the entry's dispatches (`--baseline`), GPU s | 6.71 | 8.34 | 10.46 | 17.60 |
-| entry: wall time of the session, s | 3.08 | 4.03 | 5.47 | 6.03 |
-| settled J (150 more state updates) | 5.6781 -> 5.6507 | 4.7114 -> 4.6970 | 4.4168 -> 4.3178 | 4.5079 -> 4.4993 |
-| updates with a closed gate | 15 -> 28 | 36 -> 64 | 114 -> 148 | 180 -> 214 |
-| entry: updates on the coarse grid / without a state step | 312 / 251 of 700 | 312 / 177 of 700 | 312 / 22 of 700 | 638 / 4 of 950 |
-| GPU s of the scripted drag(s) | 0.36 -> 0.06 | 0.34 -> 0.05 | 0.36 -> 0.06 | 1.64 -> 0.25; 1.67 -> 0.24; 1.61 -> 0.25 |
-| ms/update during the drag(s) | 27.5 -> 4.6 | 26.0 -> 4.2 | 27.4 -> 4.5 | 29.8 -> 4.5; 30.3 -> 4.3; 29.3 -> 4.6 |
-| ms/update in quiet phases (mean) | 10.39 -> 5.39 | 12.16 -> 7.22 | 12.79 -> 10.40 | 13.89 -> 11.30 |
+| session, GPU s: baseline -> entry | 7.20 -> 2.91 (x2.47) | 8.64 -> 3.63 (x2.38) | 10.71 -> 5.30 (x2.02) | 17.99 -> 5.64 (x3.19) |
+| 2beff76 scheme with the entry's dispatches (`--baseline`), GPU s | 6.71 | 8.34 | 10.43 | 17.60 |
+| entry: wall time of the session, s | 2.99 | 3.71 | 5.41 | 5.77 |
+| settled J (150 more state updates) | 5.6781 -> 5.6507 | 4.7114 -> 4.6940 | 4.4168 -> 4.3161 | 4.5079 -> 4.4985 |
+| updates with a closed gate | 15 -> 28 | 36 -> 56 | 114 -> 144 | 180 -> 212 |
+| entry: updates on the coarse grid / without a state step | 312 / 251 of 700 | 312 / 188 of 700 | 312 / 8 of 700 | 638 / 18 of 950 |
+| GPU s of the scripted drag(s) | 0.36 -> 0.06 | 0.34 -> 0.06 | 0.36 -> 0.06 | 1.64 -> 0.26; 1.67 -> 0.24; 1.61 -> 0.26 |
+| ms/update during the drag(s) | 27.6 -> 4.6 | 26.0 -> 4.3 | 27.4 -> 4.5 | 29.8 -> 4.8; 30.3 -> 4.3; 29.3 -> 4.7 |
+| ms/update in quiet phases (mean) | 10.62 -> 5.15 | 12.15 -> 6.41 | 12.80 -> 10.28 | 13.88 -> 10.31 |
 
-The second row says how the factor splits: the 2beff76 binary measures its own scheme 2 to 4% slower than the same
+(The baseline's base session measured 6.96 s in an earlier round of three and 7.20 s in this one; the other scenes
+repeated within 0.5%.)
+
+The second row says how the factor splits: the 2beff76 binary measures its own scheme 2 to 7% slower than the same
 scheme costs on a busy GPU, so in GPU time nearly all of the factor is the update scheme (A). In wall-clock time the
 dispatches (B) are the larger part: the 2beff76 scheme with indirect dispatches took 33.3 s for the corners session
 in the entry's tool (one round), with guarded dispatches 8.5 s, the entry 4.0 s.
@@ -145,26 +151,26 @@ Where the entry's GPU time goes (kind of update: count x median ms):
 
 | | base | corners | deck | footbridge |
 | --- | --- | --- | --- | --- |
-| coarse grid | 284 x 2.6 | 248 x 2.6 | 209 x 2.6 | 466 x 2.8 |
-| coarse grid, closed gate (two state steps) | 28 x 4.7 | 64 x 4.4 | 103 x 4.4 | 172 x 5.0 |
-| full grid, sparse with state step | 127 x 7.6 | 197 x 9.7 | 279 x 10.5 | 235 x 10.8 |
-| full grid, sparse without state step | 251 x 3.5 | 177 x 4.1 | 22 x 4.4 | 4 x 4.3 |
-| full grid, sparse, gate closed | 0 | 0 | 45 x 7.9 | 42 x 8.2 |
-| full grid, dense | 10 x 19.0 | 14 x 19.1 | 42 x 19.0 | 31 x 20.6 |
+| coarse grid | 284 x 2.6 | 256 x 2.6 | 218 x 2.6 | 459 x 2.8 |
+| coarse grid, closed gate (two state steps) | 28 x 4.7 | 56 x 4.7 | 94 x 4.4 | 179 x 5.0 |
+| full grid, sparse with state step | 127 x 7.1 | 187 x 8.8 | 288 x 9.8 | 232 x 10.1 |
+| full grid, sparse without state step | 251 x 3.4 | 188 x 3.9 | 8 x 4.2 | 18 x 4.1 |
+| full grid, sparse, gate closed | 0 | 0 | 50 x 7.4 | 33 x 7.5 |
+| full grid, dense | 10 x 19.0 | 13 x 19.1 | 42 x 19.0 | 29 x 20.6 |
 
 J at equal accumulated GPU time, baseline / entry (c: the value is the coarse grid's; -: the next move has begun):
 
 | | 0.25 s | 0.5 s | 1.0 s | 2.0 s | 3.0 s |
 | --- | --- | --- | --- | --- | --- |
-| base, opening | 5.846 / 5.799c | 5.742 / 5.664c | 5.708 / 5.625 | 5.674 / - | 5.651 / - |
-| base, after the load drag | 5.753 / 5.687c | 5.742 / 5.662 | 5.725 / 5.656 | 5.702 / - | 5.685 / - |
-| corners, opening | 4.878 / 4.831c | 4.884 / 4.714c | 4.731 / 4.673 | 4.702 / - | 4.692 / - |
-| corners, after the load drag | 6.974 / 4.729c | 4.923 / 4.700 | 4.762 / 4.696 | 4.748 / 4.689 | 4.725 / - |
-| deck, opening | 4.259 / 4.240c | 4.381 / 4.230c | 4.323 / 4.309 | 4.312 / 4.307 | 4.310 / - |
-| deck, after the pad drag | 45.6 / 4.511c | 5.037 / 4.488 | -20.0 / 4.454 | 5.631 / 4.393 | 4.578 / 4.318 |
+| base, opening | 5.846 / 5.799c | 6.076 / 5.664c | 5.715 / 5.624 | 5.679 / - | 5.655 / - |
+| base, after the load drag | 5.753 / 5.687c | 5.742 / 5.662 | 5.725 / 5.656 | 5.701 / - | 5.685 / - |
+| corners, opening | 4.878 / 4.831c | 4.884 / 4.714c | 4.735 / 4.673 | 4.703 / - | 4.693 / - |
+| corners, after the load drag | 6.974 / 4.726c | 4.923 / 4.698 | 4.762 / 4.694 | 4.748 / - | 4.725 / - |
+| deck, opening | 4.259 / 4.240c | 4.381 / 4.230c | 4.327 / 4.316 | 4.311 / 4.305 | 4.310 / - |
+| deck, after the pad drag | 45.6 / 4.446c | 5.037 / 4.320 | -20.0 / 4.432 | 5.721 / 4.383 | 4.578 / 4.312 |
 | footbridge, opening | 4.023 / 4.014c | 4.219 / 4.004c | 4.061 / - | 4.056 / - | - / - |
-| footbridge, after the S-curve drag | 4.230 / 4.088c | 4.190 / 4.133 | 4.136 / - | 4.141 / - | - / - |
-| footbridge, after the box push | 8.111 / 4.490c | -0.612 / 4.526 | 5.643 / 4.500 | 4.619 / 4.496 | 4.571 / 4.492 |
+| footbridge, after the S-curve drag | 4.230 / 4.088c | 4.190 / 4.144 | 4.136 / - | 4.141 / - | - / - |
+| footbridge, after the box push | 8.111 / 4.490c | -0.612 / 4.542 | 5.643 / 4.514 | 4.619 / 4.505 | 4.571 / 4.499 |
 
 (The baseline's 45.6, -20.0 and -0.612 are J estimates of an unconverged state after a move.)
 
@@ -179,36 +185,42 @@ J at equal accumulated GPU time, baseline / entry (c: the value is the coarse gr
 
 | checkpoint | target J | baseline: time of that update | baseline: first J <= target | entry: first J <= target | entry: J <= target from then on |
 | --- | --- | --- | --- | --- | --- |
-| base, opening, update 100 | 5.7576 | 0.341 s | 0.341 s | 0.291 s | 0.291 s |
-| base, opening, update 200 | 5.6898 | 1.467 s | 1.467 s | 0.414 s | 0.414 s |
-| base, opening, update 348 | 5.6506 | 3.025 s | 3.025 s | 0.585 s | 0.585 s |
+| base, opening, update 100 | 5.7576 | 0.374 s | 0.374 s | 0.291 s | 0.291 s |
+| base, opening, update 200 | 5.6898 | 1.641 s | 1.641 s | 0.414 s | 0.414 s |
+| base, opening, update 348 | 5.6506 | 3.215 s | 3.215 s | 0.585 s | 0.585 s |
 | base, move ending 362, +60 | 5.7344 | 0.686 s | 0.686 s | 0.028 s | 0.028 s |
-| base, move ending 362, +120 | 5.7163 | 1.319 s | 1.319 s | 0.080 s | 0.080 s |
-| corners, opening, update 100 | 4.7860 | 0.400 s | 0.385 s | 0.328 s | 0.346 s |
-| corners, opening, update 200 | 4.7038 | 1.897 s | 1.897 s | 0.569 s | 0.569 s |
-| corners, opening, update 348 | 4.6878 | 3.715 s | 3.685 s | 0.635 s | 0.635 s |
-| corners, move ending 362, +60 | 4.7657 | 1.166 s | 0.046 s | 0.009 s | 0.091 s |
-| corners, move ending 362, +120 | 4.7500 | 1.899 s | 0.046 s | 0.009 s | 0.133 s |
-| deck, opening, update 100 | 4.2364 | 0.423 s | 0.295 s | 0.258 s | never (a coarse-grid value) |
-| deck, opening, update 200 | 4.3112 | 2.214 s | 0.201 s | 0.177 s | 1.560 s |
-| deck, opening, update 348 | 4.3080 | 4.007 s | 0.209 s | 0.184 s | 1.938 s |
-| deck, move ending 362, +60 | 6.7365 | 1.695 s | 0.372 s | 0.055 s | 0.118 s |
-| deck, move ending 362, +120 | 4.5484 | 3.090 s | 0.372 s | 0.055 s | 0.749 s |
-| footbridge, opening, update 100 | 4.0101 | 0.411 s | 0.411 s | 0.294 s | never (a coarse-grid value) |
-| footbridge, opening, update 200 | 4.0555 | 2.094 s | 0.180 s | 0.156 s | 0.888 s |
-| footbridge, opening, update 228 | 4.0552 | 2.456 s | 0.180 s | 0.156 s | 0.888 s |
-| footbridge, move ending 284, +60 | 4.0862 | 1.334 s | 1.241 s | 0.003 s | (next move at 360) |
-| footbridge, move ending 284, +120 | 4.3464 | 3.017 s | 0.035 s | 0.003 s | (next move at 360) |
-| footbridge, move ending 414, +60 | 4.1279 | 1.293 s | 1.274 s | 0.003 s | (next move at 530) |
-| footbridge, move ending 414, +120 | 4.1481 | 2.428 s | 0.844 s | 0.003 s | (next move at 530) |
-| footbridge, move ending 584, +60 | 4.6663 | 1.831 s | 0.422 s | 0.010 s | 0.140 s |
-| footbridge, move ending 584, +120 | 4.5700 | 3.017 s | 0.422 s | 0.010 s | 0.464 s |
+| base, move ending 362, +120 | 5.7163 | 1.312 s | 1.312 s | 0.080 s | 0.080 s |
+| corners, opening, update 100 | 4.7860 | 0.424 s | 0.410 s | 0.328 s | 0.346 s |
+| corners, opening, update 200 | 4.7038 | 1.930 s | 1.930 s | 0.569 s | 0.569 s |
+| corners, opening, update 348 | 4.6878 | 3.746 s | 3.716 s | 0.634 s | 0.634 s |
+| corners, move ending 362, +60 | 4.7657 | 1.165 s | 0.046 s | 0.062 s | 0.062 s |
+| corners, move ending 362, +120 | 4.7500 | 1.899 s | 0.046 s | 0.094 s | 0.094 s |
+| deck, opening, update 100 | 4.2364 | 0.438 s | 0.296 s | 0.258 s | never (a coarse-grid value) |
+| deck, opening, update 200 | 4.3112 | 2.251 s | 0.201 s | 0.177 s | 1.101 s |
+| deck, opening, update 348 | 4.3080 | 4.044 s | 0.209 s | 0.184 s | never before the move at 350 (see below) |
+| deck, move ending 362, +60 | 6.7365 | 1.698 s | 0.373 s | 0.038 s | 0.101 s |
+| deck, move ending 362, +120 | 4.5484 | 3.094 s | 0.373 s | 0.038 s | 0.698 s |
+| footbridge, opening, update 100 | 4.0101 | 0.413 s | 0.413 s | 0.294 s | never (a coarse-grid value) |
+| footbridge, opening, update 200 | 4.0555 | 2.089 s | 0.179 s | 0.156 s | 0.787 s |
+| footbridge, opening, update 228 | 4.0552 | 2.451 s | 0.179 s | 0.156 s | 0.787 s |
+| footbridge, move ending 284, +60 | 4.0862 | 1.333 s | 1.240 s | 0.003 s | (next move at 360) |
+| footbridge, move ending 284, +120 | 4.3464 | 3.016 s | 0.035 s | 0.003 s | (next move at 360) |
+| footbridge, move ending 414, +60 | 4.1279 | 1.293 s | 1.274 s | 0.005 s | (next move at 530) |
+| footbridge, move ending 414, +120 | 4.1481 | 2.428 s | 0.844 s | 0.005 s | (next move at 530) |
+| footbridge, move ending 584, +60 | 4.6663 | 1.831 s | 0.422 s | 0.010 s | 0.135 s |
+| footbridge, move ending 584, +120 | 4.5700 | 3.017 s | 0.422 s | 0.010 s | 0.426 s |
 
-Geometric means of baseline / entry: 26.7 as the scoring is written (baseline's time of the update against the
-entry's first crossing, 24 checkpoints); 7.5 with the first crossing for both; 5.2 with "J stays below the target
-from then on" for both (18 checkpoints where that happens for the baseline). The small times after the moves are
-crossings on the coarse grid during or right after the drag. The weakest honest figure is the deck's opening: the
-entry stays below the baseline's J(200) from 1.56 s on, the baseline reaches that update after 2.21 s.
+Geometric means of baseline / entry: 22.3 as the scoring is written (baseline's time of the update against the
+entry's first crossing, 24 checkpoints); 6.3 with the first crossing for both; 6.3 with "J stays below the target
+from then on" for both (17 checkpoints where that happens for the baseline; the entry misses one of them). The small
+times after the moves are crossings on the coarse grid during or right after the drag.
+
+The weakest point is the deck's opening. The entry is on the baseline's plateau from about 1.1 s on (the baseline
+reaches its update 200 after 2.25 s and 348 after 4.04 s), but its J estimate swings between 4.304 and 4.311 around
+the baseline's flat 4.3080: 4.3063 at update 348, 4.3085 at the dense refresh that follows. The J of a state with an
+energy error underestimates the objective by that error, and the entry lets the design move in sparse updates up to
+the gate's tolerance (1% of the compliance), where 2beff76 went dense above a quarter of it; on the deck the state's
+error stays between 20% and 100% of the tolerance. The settled J in the tables is from a converged dense state.
 
 ### The page (estimated from headless Chromium; a browser window was not measured)
 
@@ -216,13 +228,17 @@ entry stays below the baseline's J(200) from 1.56 s on, the baseline reaches tha
 
 | | 2beff76 | entry |
 | --- | --- | --- |
-| corners: frames/s | 24 to 27 | 56 to 60 |
-| corners: updates/s, coarse grid / full grid | 38 to 46 / 24 | 95 to 155 / 60 to 100 |
-| corners: update number after 14 s | 389 | 1209 |
-| footbridge: frames/s | 24 to 31 | 56 to 62 |
-| footbridge: updates/s, coarse grid / full grid | 38 to 44 / 24 | 110 to 155 / 60 |
-| footbridge: update number after 14 s | 383 | 972 |
+| corners: frames/s | 24 to 27 | 60 |
+| corners: updates/s, coarse grid / full grid | 38 to 46 / 24 | 167 to 198 / 74 to 118 |
+| corners: update number after 14 s | 389 | 1453 |
+| footbridge: frames/s | 24 to 31 | 60 |
+| footbridge: updates/s, coarse grid / full grid | 38 to 44 / 24 | 141 to 225 / 56 to 74 |
+| footbridge: update number after 14 s | 383 | 1013 |
 | time from navigation to the first update | 2.3 to 2.8 s | 2.8 s |
+
+One change of the page itself is in these figures: its frame-rate window now starts when the scene is ready. Before,
+the first window included the frames of the set-up, which read as dropped frames and cut the GPU budget per frame
+from 14 to about 11 ms for the first seconds of every scene.
 
 On a 128x64x64 grid with 16 updates per frame the page reaches about 800 updates/s: 1.2 ms of CPU and launch cost
 per update remain (about 200 direct dispatches).
@@ -231,11 +247,11 @@ Stills of the end of the four sessions, baseline left, entry right:
 `scratch/fable/contest/stills/final/all_pairs.png` (same topologies on base, corners and footbridge; the deck's
 arches carry fewer, thicker hangers at a J that is 2.2% lower).
 
-## Checks (8c21578 and the hand-in commit)
+## Checks (the hand-in commit, built from a clean worktree)
 
 - `cpp/tests/check.sh`: all fingerprints match. The 17 fingerprints of 2beff76 are unchanged; three cases are new
   (`64x32x32_{base,deck,footbridge}_move`: coarse opening with a second level, coarse grid on moves, hand-back
-  options, `stateEvery`, `coarseVoidStrip`, `sparseStay`).
+  options, `stateEvery`, `coarseVoidStrip`, `sparseStay`, `sparseRings 1`).
 - `cpp/tools/build_web.sh --check`: up to date. `node cpp/tests/page_check.mjs 128`: passed.
 - Page text: 3d.html describes the 200-update coarse opening, the hand-back, the coarse grid on moves (with the
   coarse deck's thickness and the void strip), sparse updates including the stay rule, the dense refresh at every
@@ -244,12 +260,16 @@ arches carry fewer, thicker hangers at a J that is 2.2% lower).
 ## Known issues and limits
 
 - Deck and footbridge opening: the full grid takes over at 0.6 s and needs about 20 updates to work off the
-  difference between the coarse and the fine model; its J estimate then oscillates by about 0.005 around the
-  plateau (the dense refresh corrects what the sparse updates' frozen void hides), which is why "stays below the
-  baseline's J(200)" comes late on the deck.
-- While the coarse grid runs, the picture is blocky (2x2x2 cells): for the drag and 100 updates after it (about
-  0.3 s of GPU time at 512).
-- The footbridge's full-grid updates cost 11 ms, so the page runs one per frame there.
+  difference between the coarse and the fine model; then its J estimate swings around the plateau (see the
+  paragraph on the deck above).
+- The first updates after a hand-back are dense and cost 20 to 40 ms each at 512: the page drops a few frames
+  there.
+- While the coarse grid runs, the picture is ribbed (blocks of 2x2x2 cells): for the drag and 100 updates after it
+  (about 0.3 s of GPU time at 512). `?coarseview=linear` (`DemoOptions::coarseShowLinear`) shows the same iterate
+  interpolated between the coarse cell centres instead, which looks smooth
+  (`scratch/fable/contest/pageshots/cv_pair.png`: blocks left, interpolated right). It is off because the rules
+  rule out smoothing; I read interpolating a coarse field for display as not being that, but it is the owner's call.
+- The footbridge's full-grid updates cost 10 ms, so the page runs about one per frame there.
 - Memory is unchanged (2.9 GiB, 4.0 GiB on the footbridge); 1024x512x512 does not fit in 16 GB (dense storage).
 - The guard relies on WGSL's rule that `workgroup_id` and uniform-buffer values are uniform (an early return before
   `workgroupBarrier()` is then allowed). Checked with Dawn's Tint natively and in Chromium; not on other browsers.
@@ -261,7 +281,9 @@ arches carry fewer, thicker hangers at a J that is 2.2% lower).
   settles 1% lower, but the designs are visibly simpler (base: 3 holes instead of 5).
 - Keeping the CG search direction across design steps: the gate stays closed in 446 to 673 of 700 updates.
 - Sparse updates on the coarse grid: base 8% faster, corners, deck and footbridge 1 to 3% slower.
-- A larger skip tolerance for the state step (0.1, 0.2 instead of 0.05): within 3% either way.
+- A larger skip tolerance for the state step (0.1, 0.2 instead of 0.05), a state step only every 4th update, a stay
+  factor of 8: within 3% either way. A dense refresh every 24th or 32nd state step: up to 8% faster on the deck,
+  but its settled J is 0.8% higher.
 - K-cycle state step for closed gates (inner CG on multigrid level 1): 1.7x fewer closed-gate updates at 1.4x the
   cost. A stale coarsest-level factorization: more closed-gate updates on the deck (118 -> 141).
 - Larger design steps (`scaleMax`, `sdsTau`): no effect on the trajectory; the surrogate limits the step.
