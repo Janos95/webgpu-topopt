@@ -3,6 +3,7 @@
 struct CtrlU {
   nSlots: u32, gslot: u32, ffslot: u32, gmax: f32,
   mmInner: u32, mmBase: u32, gateSkip: u32, fuseDobj: u32,
+  rebuildRatio: f32, pqSlot: u32, sPrevOpen: u32, p0: u32,
 };
 @group(0) @binding(0) var<uniform> P: CtrlU;
 @group(0) @binding(1) var<storage, read_write> S: array<f32>;
@@ -41,7 +42,17 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     // the line search and the step: on the whole grid (group 7) or on the active tiles (group 8, S[210] says which)
     if (runDes) { m |= select(1u << 7u, 1u << 8u, S[210u] > 0.5); }
     // the rebuild of the active set after the design step (group 9): S[211] says whether it is wanted
-    if (runDes && S[211u] > 0.5) { m |= 1u << 9u; }
+    var rebuild = runDes && S[211u] > 0.5;
+    // (rebuildRatio > 0) Also when the search direction of this update's sparse state step was far stiffer than its
+    // residual says, p.Kp > rebuildRatio * r.z: then the design has moved close to the edge of the active set, where
+    // the nodes are held, and the multigrid correction (which knows nothing of that edge) overshoots there. This
+    // rebuild does not wait for a design step; the direction then starts afresh (its values on new tiles are old).
+    if (P.rebuildRatio > 0.0 && S[210u] > 0.5 && S[212u] < 0.5 && S[P.pqSlot] > P.rebuildRatio * S[P.gslot]) {
+      rebuild = true;
+      S[216u] += 1.0;
+      if (!runDes) { S[P.sPrevOpen] = 1.0; }
+    }
+    if (rebuild) { m |= 1u << 9u; }
 #endif
     wMask = m;
   }

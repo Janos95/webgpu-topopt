@@ -10,6 +10,7 @@ param sparseRebuild 4
 param sparsePeriod 16
 param sparseCalm 1
 param sparseStay 4
+param sparseRebuildRatio 20
 param gamma 0.14
 param loadPad 2
 param f16Krylov 1

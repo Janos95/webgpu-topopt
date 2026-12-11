@@ -47,7 +47,7 @@ constexpr uint32_t IND_ACT = 9;  // the rebuild of the active set after a design
 // what such an update runs instead
 constexpr uint32_t IND_STATE1 = 10, IND_SKIP = 11;
 constexpr uint32_t SL_ZERO = 700;  // a slot that nothing writes
-constexpr uint32_t SL_SP_MODE = 200, SL_SP_END = 216;  // slots of shaders/solver/spmode.wgsl
+constexpr uint32_t SL_SP_MODE = 200, SL_SP_END = 217;  // slots of shaders/solver/spmode.wgsl
 constexpr uint32_t SL_TAKEOVER = 680;  // 4 slots: f.v, f.v - v.K v, |r|^2 of the interpolated displacement at a takeover
 constexpr size_t MV_WORD = 9, NPARTS_WORD = 19;  // words of the design uniform block that some kernels reuse
 constexpr uint32_t MAX_PARTS = 1024, MAX_IND_SLOTS = 256;
@@ -1832,9 +1832,10 @@ struct Solver::Impl {
         pr.state[modeCtrlAt] = op3D("spmode", 0, {},
                                     {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max), U(double(std::max(1, o.sparsePeriod))), U(tNode.count()),
                                      F(o.sparseMaxActive), F(o.sparseVoidTol), U(cg.sPrevOpen), F(o.sparseCalm), U(double(std::max(1, o.sparseRebuild))),
-                                     U(double(std::max(1, o.stateEvery))), F(o.stateSkipTol), F(o.sparseStay), U(0), U(0)},
+                                     U(double(std::max(1, o.stateEvery))), F(o.stateSkipTol), F(o.sparseStay), F(o.sparseRebuildRatio), U(pq)},
                                     {{1, S}, {2, indTable}, {3, indBuf}, {4, COUNTS}}, 1, 1, 1);
-      pr.stats[designCtrlAt] = op3D("desctrl", 0, sp ? Flags{{"SPARSE", "1"}} : Flags{}, {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max), U(1), U(SL_MM), U(1), U(1)},
+      pr.stats[designCtrlAt] = op3D("desctrl", 0, sp ? Flags{{"SPARSE", "1"}} : Flags{}, {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max), U(1), U(SL_MM), U(1), U(1),
+                                     F(sp ? o.sparseRebuildRatio : 0.0), U(pq), U(cg.sPrevOpen), U(0)},
                                     sp ? Binds{{1, S}, {2, indTable}, {3, indBuf}, {4, COUNTS}} : Binds{{1, S}, {2, indTable}, {3, indBuf}}, 1, 1, 1);
     }
     return progs.emplace(parity, std::move(pr)).first->second;

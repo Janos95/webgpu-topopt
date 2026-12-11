@@ -129,6 +129,14 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   by a factor of at most F is followed by another sparse update, i.e. one more state step on the active tiles (two in
   a row at most, then the dense update comes). On the deck and the footbridge, where the state's error stays near
   the tolerance, this happens every 10 to 20 updates.
+- `sparseRebuildRatio = R`: between two rebuilds of the active set the design moves towards the set's edge, where
+  the nodes are held. The multigrid correction knows nothing of that edge and overshoots beside it; the search
+  direction then is far stiffer than its residual says (p.Kp / r.z of 20 to 200 instead of 2 to 8), r.z
+  over-estimates the state's error by that factor and closes the gate, although |r| and the compliance are as
+  before. With `sparseRebuildRatio` a sparse state step with p.Kp > R r.z rebuilds the active set at once (also in
+  an update without a design step; the direction then starts afresh), and such a reading counts as mild for
+  `sparseStay`. Without it this happened 6 times in 388 full-grid updates on the deck (readings of up to 169 times
+  the tolerance), each followed by two dense updates.
 - `guardedDispatch` (on by default, also in the library): the solver decides on the GPU which kernels of an update
   run (the design passes behind the energy gate, a second state step, the dense or the sparse variants) and how many
   tiles the sparse ones cover: control kernels write a table of dispatch sizes. Dispatching from that table with
@@ -145,7 +153,7 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   each has one pipeline; kernels that nothing switches bind an entry larger than any dispatch.
   `guardedDispatch = false` gives the indirect dispatches back.
 - The demos run the opening as 200 updates at half the resolution, `coarseOnMove = 100`, both takeover options,
-  `coarseVoidStrip = 4`, `stateEvery = 3`, `sparseStay = 4`, and
+  `coarseVoidStrip = 4`, `stateEvery = 3`, `sparseStay = 4`, `sparseRebuildRatio = 20`, and
   looser sparse settings than the library's defaults (`sparsePeriod = 16`, `sparseRebuild = 4`, `sparseCalm = 1`,
   `sparseRings = 1`):
   since large moves of the design now happen on the coarse grid, the full grid only refines. `coarseStart2` is off

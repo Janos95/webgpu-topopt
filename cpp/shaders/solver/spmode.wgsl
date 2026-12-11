@@ -8,7 +8,7 @@ struct ModeU {
   nSlots: u32, gslot: u32, ffslot: u32, gmax: f32,
   period: u32, nodeTiles: u32, maxFrac: f32, voidTol: f32,
   sPrevOpen: u32, calm: f32, rebuild: u32, stateEvery: u32,
-  skipTol: f32, stay: f32, p1: u32, p2: u32,
+  skipTol: f32, stay: f32, rebuildRatio: f32, pqSlot: u32,
 };
 @group(0) @binding(0) var<uniform> P: ModeU;
 @group(0) @binding(1) var<storage, read_write> S: array<f32>;
@@ -41,7 +41,9 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     // update, i.e. by one more state step on the active tiles, instead of dense updates; two in a row at most.
     let wasSparse = S[200u] > 0.5;
     let closedRun = S[215u];
-    let stay = P.stay > 0.0 && wasSparse && !lastOpen && closedRun < 2.0 && S[P.gslot] <= P.stay * P.gmax * S[P.ffslot];
+    // (with rebuildRatio: also when that reading is unreliable, see desctrl: the active set has been rebuilt since)
+    let mild = S[P.gslot] <= P.stay * P.gmax * S[P.ffslot] || (P.rebuildRatio > 0.0 && S[P.pqSlot] > P.rebuildRatio * S[P.gslot]);
+    let stay = P.stay > 0.0 && wasSparse && !lastOpen && closedRun < 2.0 && mild;
     let sparse = eligible && synced && voidOk && ((lastOpen && calm) || stay) && (sinceState + 1.0 < f32(P.period));
     S[215u] = select(0.0, closedRun + 1.0, stay && sparse);
     // (the copy costs a pass over the displacement: only when the next update could be sparse)

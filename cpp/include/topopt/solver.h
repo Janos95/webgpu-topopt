@@ -81,6 +81,12 @@ struct SolverParams {
   // sparse update instead (one more state step on the active tiles, no design step in between); after two such
   // updates in a row the dense one comes.
   double sparseStay = 0;
+  // The active set is rebuilt after every sparseRebuild-th sparse update. With sparseRebuildRatio > 0 also when a
+  // sparse state step finds its search direction far stiffer than its residual says (p.Kp > sparseRebuildRatio * r.z;
+  // 2 to 8 is normal): the design has then moved close to the edge of the active set, where the nodes are held, and
+  // the multigrid correction overshoots there, so that r.z over-estimates the state's error (by a factor of up to
+  // 200) and closes the gate. Such a reading also counts as mild for sparseStay.
+  double sparseRebuildRatio = 0;
   // Coarse-to-fine start: the first coarseStart updates after init() run on a grid of half the resolution (an eighth
   // of the cells, so they cost about a sixth); phi() shows that design, every coarse cell as eight cells. Then the
   // design and the displacement are interpolated to this grid and the updates continue here. 0: off. Needs grid

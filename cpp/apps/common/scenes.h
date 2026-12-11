@@ -77,6 +77,10 @@ struct DemoOptions {
   // more state step on the active tiles), twice in a row at most, before dense updates take over
   // (SolverParams::sparseStay).
   double sparseStay = 4;
+  // The active set is also rebuilt when a sparse state step finds its direction more than 20 times as stiff as its
+  // residual says (2 to 8 is normal): the sign that the design has reached the edge of the set
+  // (SolverParams::sparseRebuildRatio).
+  double sparseRebuildRatio = 20;
   // While the state's energy error is below a twentieth of the gate's tolerance, only every third update on the
   // full grid has a state step (SolverParams::stateEvery, stateSkipTol).
   int stateEvery = 3;
@@ -96,7 +100,7 @@ inline topopt::SolverParams solverParams(const Scene& sc, topopt::SolverParams p
   p.takeoverSharpen = demoOptions().takeoverSharpen; p.takeoverScale = demoOptions().takeoverScale;
   p.coarseVoidStrip = demoOptions().coarseVoidStrip; p.deferShow = demoOptions().deferShow; p.coarseShowLinear = demoOptions().coarseShowLinear;
   p.sparsePeriod = demoOptions().sparsePeriod; p.sparseRebuild = demoOptions().sparseRebuild; p.sparseCalm = demoOptions().sparseCalm;
-  p.stateEvery = demoOptions().stateEvery; p.sparseStay = demoOptions().sparseStay; p.sparseRings = demoOptions().sparseRings;
+  p.stateEvery = demoOptions().stateEvery; p.sparseStay = demoOptions().sparseStay; p.sparseRebuildRatio = demoOptions().sparseRebuildRatio; p.sparseRings = demoOptions().sparseRings;
   p.gateEnergy = demoOptions().gateEnergy;
   return p;
 }
