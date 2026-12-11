@@ -10,6 +10,7 @@ param sparseMaxActive 1
 param sparseRebuild 4
 param sparsePeriod 16
 param sparseCalm 1
+param sparseStay 4
 param gamma 0.14
 param volPenalty 36
 param f16Krylov 0

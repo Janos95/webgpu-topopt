@@ -69,6 +69,10 @@ struct DemoOptions {
   // dense update every 16th, the active set rebuilt after every 4th sparse update, and sparse whenever the gate is open.
   int sparsePeriod = 16, sparseRebuild = 4;
   double sparseCalm = 1.0;
+  // A sparse update that leaves the gate closed by a factor of at most 4 is followed by another sparse update (one
+  // more state step on the active tiles), twice in a row at most, before dense updates take over
+  // (SolverParams::sparseStay).
+  double sparseStay = 4;
   // While the state's energy error is below a twentieth of the gate's tolerance, only every third update on the
   // full grid has a state step (SolverParams::stateEvery, stateSkipTol).
   int stateEvery = 3;
@@ -88,7 +92,7 @@ inline topopt::SolverParams solverParams(const Scene& sc, topopt::SolverParams p
   p.takeoverSharpen = demoOptions().takeoverSharpen; p.takeoverScale = demoOptions().takeoverScale;
   p.coarseVoidStrip = demoOptions().coarseVoidStrip; p.deferShow = demoOptions().deferShow;
   p.sparsePeriod = demoOptions().sparsePeriod; p.sparseRebuild = demoOptions().sparseRebuild; p.sparseCalm = demoOptions().sparseCalm;
-  p.stateEvery = demoOptions().stateEvery;
+  p.stateEvery = demoOptions().stateEvery; p.sparseStay = demoOptions().sparseStay;
   p.gateEnergy = demoOptions().gateEnergy;
   return p;
 }

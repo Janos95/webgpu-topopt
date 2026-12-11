@@ -8,7 +8,7 @@ struct ModeU {
   nSlots: u32, gslot: u32, ffslot: u32, gmax: f32,
   period: u32, nodeTiles: u32, maxFrac: f32, voidTol: f32,
   sPrevOpen: u32, calm: f32, rebuild: u32, stateEvery: u32,
-  skipTol: f32, p0: u32, p1: u32, p2: u32,
+  skipTol: f32, stay: f32, p1: u32, p2: u32,
 };
 @group(0) @binding(0) var<uniform> P: ModeU;
 @group(0) @binding(1) var<storage, read_write> S: array<f32>;
@@ -37,11 +37,16 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     // (the period counts the updates that take a state step: the void's displacement only falls behind there. With
     // stateEvery > 1 that is S[214]; otherwise every sparse update has one.)
     let sinceState = select(since, S[214u], P.stateEvery > 1u);
-    let sparse = eligible && synced && voidOk && lastOpen && calm && (sinceState + 1.0 < f32(P.period));
+    // (stay > 0) A sparse update that left the gate closed by a factor of at most `stay` is followed by another sparse
+    // update, i.e. by one more state step on the active tiles, instead of dense updates; two in a row at most.
+    let wasSparse = S[200u] > 0.5;
+    let closedRun = S[215u];
+    let stay = P.stay > 0.0 && wasSparse && !lastOpen && closedRun < 2.0 && S[P.gslot] <= P.stay * P.gmax * S[P.ffslot];
+    let sparse = eligible && synced && voidOk && ((lastOpen && calm) || stay) && (sinceState + 1.0 < f32(P.period));
+    S[215u] = select(0.0, closedRun + 1.0, stay && sparse);
     // (the copy costs a pass over the displacement: only when the next update could be sparse)
     let wantSync = eligible && voidOk && lastOpen && calm;
     if (!sparse) { S[207u] = select(0.0, 1.0, wantSync); }
-    let wasSparse = S[200u] > 0.5;
     S[200u] = select(0.0, 1.0, sparse);
     S[201u] = select(0.0, since + 1.0, sparse);
     S[202u] = f32(nAct);

@@ -47,7 +47,7 @@ constexpr uint32_t IND_ACT = 9;  // the rebuild of the active set after a design
 // what such an update runs instead
 constexpr uint32_t IND_STATE1 = 10, IND_SKIP = 11;
 constexpr uint32_t SL_ZERO = 700;  // a slot that nothing writes
-constexpr uint32_t SL_SP_MODE = 200, SL_SP_END = 215;  // slots of shaders/solver/spmode.wgsl
+constexpr uint32_t SL_SP_MODE = 200, SL_SP_END = 216;  // slots of shaders/solver/spmode.wgsl
 constexpr uint32_t SL_TAKEOVER = 680;  // 4 slots: f.v, f.v - v.K v, |r|^2 of the interpolated displacement at a takeover
 constexpr size_t MV_WORD = 9, NPARTS_WORD = 19;  // words of the design uniform block that some kernels reuse
 constexpr uint32_t MAX_PARTS = 1024, MAX_IND_SLOTS = 256;
@@ -228,7 +228,7 @@ struct Solver::Impl {
   // buffers
   uint64_t allocated = 0;
   wgpu::Buffer vBufs[2], r, z, zTmp, pBufs[2], f, loadU, padU, padMoveU, padSave, E, K0, Ltri;
-  wgpu::Buffer phi, AE, dX, dY, phiR, PART, PART_BIG, indBuf, indTable, S;
+  wgpu::Buffer phi, AE, dX, dY, phiR, PART, PART_BIG, indBuf, indTable, indAlways, S;
   uint64_t padSaveCap = 0;
   int vIdx = 0;
 
@@ -279,8 +279,6 @@ struct Solver::Impl {
   std::vector<Solver::ShaderText> sources;
   std::set<std::string> verified;  // kernel variants of shaders/solver/variants.txt
   std::unordered_map<std::string, Op> ops;
-  std::unordered_map<uintptr_t, std::pair<std::string, std::string>> pipeCode;  // family and expanded source of a pipeline
-  std::unordered_map<uintptr_t, wgpu::ComputePipeline> guardPipes;             // by the unguarded pipeline
   std::unordered_map<std::string, Op> guardOps;
   struct Program { Ops state, stats, design, hier; };
   std::map<int, Program> progs;  // update program by parity of the displacement ping-pong
@@ -364,10 +362,10 @@ struct Solver::Impl {
     const std::string code = wgsl::source("solver/" + family + ".wgsl", d);
     auto it = pipes.find(code);
     if (it != pipes.end()) return it->second;
-    wgpu::ComputePipeline p = gpu::computePipeline(device, code, family.c_str());
+    // (with guardedDispatch every kernel carries the guard, see below; `sources` lists the verified texts)
+    wgpu::ComputePipeline p = gpu::computePipeline(device, o.guardedDispatch ? guardSource(code) : code, family.c_str());
     sources.push_back({variant, code});
     pipes.emplace(code, p);
-    pipeCode.emplace(reinterpret_cast<uintptr_t>(p.Get()), std::pair<std::string, std::string>{family, code});
     return p;
   }
 
@@ -376,9 +374,10 @@ struct Solver::Impl {
   // size, and every workgroup outside the size in the dispatch table returns at once: the same workgroups do the same
   // work as with dispatchWorkgroupsIndirect from that table. (An indirect dispatch costs a browser a validation pass
   // with a buffer and a bind group of its own, about 0.4 ms of CPU time on this stack; with 190 of them per update the
-  // GPU waited for the CPU most of the time.) The guard is added to the verified kernel text mechanically: the table
-  // entry as a uniform block at binding 15, the test as the first statement of main, and num_workgroups replaced by
-  // the entry (what that builtin gives under an indirect dispatch).
+  // GPU waited for the CPU most of the time.) The guard is added to the verified kernel text mechanically: an entry
+  // of the table as a uniform block at binding 15, the test as the first statement of main, and num_workgroups
+  // limited by the entry (which gives what that builtin gives under an indirect dispatch). Every kernel gets it, so
+  // that a kernel has one pipeline; ops that nothing switches bind an entry larger than any dispatch (indAlways).
   static std::string guardSource(const std::string& code) {
     const size_t m = code.find("fn main(");
     const size_t brace = m == std::string::npos ? m : code.find('{', m);
@@ -408,24 +407,17 @@ struct Solver::Impl {
       params = std::string("@builtin(workgroup_id) guard_wid_: vec3u") + (none ? "" : ", ") + params;
     }
     body += wid + " >= GUARD_.n)) { return; }";
-    if (!nw.empty()) body += "\n  let " + nw + " = GUARD_.n;";
+    if (!nw.empty()) body += "\n  let " + nw + " = min(guard_nw_, GUARD_.n);";
     return code.substr(0, at) + "struct GuardU_ { n: vec3u, pad: u32 };\n@group(0) @binding(15) var<uniform> GUARD_: GuardU_;\n" + code.substr(at, m + 8 - at) + params +
            "{" + body + code.substr(brace + 1);
   }
-  // `op` as a guarded op on entry `slot` of the dispatch table
+  // `op` on entry `slot` of the dispatch table
   Op guardedOp(const Op& op, uint32_t slot) {
     const std::string key = std::to_string(reinterpret_cast<uintptr_t>(op.bindGroup.Get())) + '|' + std::to_string(slot) + '|' + std::to_string(op.wx) + ',' +
                             std::to_string(op.wy) + ',' + std::to_string(op.wz);
     auto it = guardOps.find(key);
     if (it != guardOps.end()) return it->second;
-    const uintptr_t base = reinterpret_cast<uintptr_t>(op.pipeline.Get());
-    auto gp = guardPipes.find(base);
-    if (gp == guardPipes.end()) {
-      const auto& [family, code] = pipeCode.at(base);
-      gp = guardPipes.emplace(base, gpu::computePipeline(device, guardSource(code), family.c_str())).first;
-    }
     Op g = op;
-    g.pipeline = gp->second;
     std::vector<std::pair<uint32_t, gpu::Res>> entries;
     entries.emplace_back(0, gpu::Res(op.ub));
     for (const auto& e : op.binds) entries.push_back(e);
@@ -473,6 +465,7 @@ struct Solver::Impl {
     o2.pipeline = pipeline;
     o2.ub = ub;
     o2.binds.assign(entries.begin() + 1, entries.end());
+    if (o.guardedDispatch) entries.emplace_back(15, gpu::Res(indAlways));
     o2.bindGroup = gpu::bindGroupAt(device, pipeline, std::move(entries));
     o2.wx = gx; o2.wy = gy; o2.wz = gz;
     ops.emplace(std::move(key), o2);
@@ -611,6 +604,12 @@ struct Solver::Impl {
     partBigEntries = std::max<uint64_t>({1024, wgNode, wgElem, wgGradX});
     PART_BIG = buf(partBigEntries * 16);
     indBuf = buf(MAX_IND_SLOTS * IND_STRIDE, wgpu::BufferUsage::Indirect | wgpu::BufferUsage::Uniform);
+    {
+      // (a buffer of its own: the control kernels, which write the table, bind it too)
+      const uint32_t all[4] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0};
+      indAlways = uniform(16);
+      queue.WriteBuffer(indAlways, 0, all, sizeof all);
+    }
     S = buf(SL_NSLOTS * Fb);
     writeFloats(S, SL_SCALE, {1});
     writeFloats(S, SL_DOBJ_DIRTY, {1, 0});
@@ -1637,7 +1636,7 @@ struct Solver::Impl {
       uint32_t slot;
       if (f2 == indMap.end()) {
         slot = uint32_t(indEntries.size());
-        if (slot >= MAX_IND_SLOTS) throw std::logic_error("topopt::Solver: indirect dispatch table is full");
+        if (slot >= MAX_IND_SLOTS) throw std::logic_error("topopt::Solver: dispatch table is full");
         indMap.emplace(key, slot);
         indEntries.push_back(e);
       } else slot = f2->second;
@@ -1654,7 +1653,7 @@ struct Solver::Impl {
       uint32_t slot;
       if (f2 == indMap.end()) {
         slot = uint32_t(indEntries.size());
-        if (slot >= MAX_IND_SLOTS) throw std::logic_error("topopt::Solver: indirect dispatch table is full");
+        if (slot >= MAX_IND_SLOTS) throw std::logic_error("topopt::Solver: dispatch table is full");
         indMap.emplace(key, slot);
         indEntries.push_back(e);
       } else slot = f2->second;
@@ -1821,7 +1820,7 @@ struct Solver::Impl {
         pr.state[modeCtrlAt] = op3D("spmode", 0, {},
                                     {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max), U(double(std::max(1, o.sparsePeriod))), U(tNode.count()),
                                      F(o.sparseMaxActive), F(o.sparseVoidTol), U(cg.sPrevOpen), F(o.sparseCalm), U(double(std::max(1, o.sparseRebuild))),
-                                     U(double(std::max(1, o.stateEvery))), F(o.stateSkipTol), U(0), U(0), U(0)},
+                                     U(double(std::max(1, o.stateEvery))), F(o.stateSkipTol), F(o.sparseStay), U(0), U(0)},
                                     {{1, S}, {2, indTable}, {3, indBuf}, {4, COUNTS}}, 1, 1, 1);
       pr.stats[designCtrlAt] = op3D("desctrl", 0, sp ? Flags{{"SPARSE", "1"}} : Flags{}, {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max), U(1), U(SL_MM), U(1), U(1)},
                                     sp ? Binds{{1, S}, {2, indTable}, {3, indBuf}, {4, COUNTS}} : Binds{{1, S}, {2, indTable}, {3, indBuf}}, 1, 1, 1);

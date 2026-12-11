@@ -75,6 +75,12 @@ struct SolverParams {
   // (sparsePeriod counts the updates that take a state step.)
   int stateEvery = 1;
   double stateSkipTol = 0.05;
+  // A sparse update takes one state step. When that leaves the gate closed, the next update is a dense one (with a
+  // second state step if needed), and one more dense update follows before sparse updates resume. With
+  // sparseStay > 0 a sparse update that left the gate closed by a factor of at most sparseStay is followed by another
+  // sparse update instead (one more state step on the active tiles, no design step in between); after two such
+  // updates in a row the dense one comes.
+  double sparseStay = 0;
   // Coarse-to-fine start: the first coarseStart updates after init() run on a grid of half the resolution (an eighth
   // of the cells, so they cost about a sixth); phi() shows that design, every coarse cell as eight cells. Then the
   // design and the displacement are interpolated to this grid and the updates continue here. 0: off. Needs grid

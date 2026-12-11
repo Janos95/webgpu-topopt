@@ -143,6 +143,7 @@ int main(int argc, char** argv) {
       else if (name == "voidMovesOnFullGrid") params.voidMovesOnFullGrid = v != 0;
       else if (name == "coarseVoidStrip") params.coarseVoidStrip = v;
       else if (name == "guardedDispatch") params.guardedDispatch = v != 0;
+      else if (name == "sparseStay") params.sparseStay = v;
       else if (name == "coarseStart2") params.coarseStart2 = int(v);
       else if (name == "coarseOnMove") params.coarseOnMove = int(v);
       else if (name == "takeoverSharpen") params.takeoverSharpen = int(v);
