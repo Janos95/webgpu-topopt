@@ -458,6 +458,9 @@ moves, which are 76 and 116 updates apart in the script.
   is where most checkpoints of the primary metric are reached): with the pivot's root worked out by every thread,
   which saves one barrier stage per column, it took 0.28 instead of 0.29 ms, and all fingerprints changed in the
   last bits (the compiler then turns x / sqrt(y) into a multiplication by the inverse root). Reverted.
+- A higher limit for the active fraction of sparse updates (`sparseMaxActive` 0.8 and 0.95 instead of 0.6), for the
+  deck's dense phase after its drag (68 to 76% of the tiles are active there): 73 instead of 79 dense updates, the
+  session's time unchanged within the noise of one round (6.07 s). It is the closed gate that keeps that phase dense.
 - K-cycle state step for closed gates (inner CG on multigrid level 1): 1.7x fewer closed-gate updates at 1.4x the
   cost. A stale coarsest-level factorization: more closed-gate updates on the deck (118 -> 141).
 - Larger design steps (`scaleMax`, `sdsTau`): no effect on the trajectory; the surrogate limits the step.
