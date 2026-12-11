@@ -6,23 +6,22 @@ Measured on the local RTX 4070 Ti SUPER at 512x256x256, baseline = 2beff76 with 
 
 | | base | corners | deck | footbridge |
 | --- | --- | --- | --- | --- |
-| scripted session, GPU s (minimum of 3 rounds) | 7.06 -> 2.91 (x2.43) | 8.65 -> 3.63 (x2.38) | 10.60 -> 5.18 (x2.05) | 17.97 -> 5.63 (x3.19) |
-| the same session, wall-clock s | about 24 -> 3.0 | about 25 -> 3.7 | about 26 -> 5.3 | about 38 -> 5.8 |
+| scripted session, GPU s (minimum of 3 rounds) | 7.06 -> 3.06 (x2.31) | 8.65 -> 3.81 (x2.27) | 10.60 -> 6.18 (x1.72) | 17.97 -> 7.07 (x2.54) |
+| the same session, wall-clock s | about 24 -> 3.1 | about 25 -> 3.9 | about 26 -> 6.3 | about 38 -> 7.2 |
 | ms/update during the scripted drags | 27.7 -> 4.6 | 26.0 -> 4.3 | 27.3 -> 4.5 | 29.8 -> 4.8 |
-| ms/update in quiet phases | 10.4 -> 5.2 | 12.2 -> 6.4 | 12.8 -> 10.0 | 13.9 -> 10.4 |
-| settled J (150 more state updates) | 5.6781 -> 5.6507 | 4.7114 -> 4.6940 | 4.4168 -> 4.3118 | 4.5079 -> 4.4970 |
-| time to the same objective of the design: opening; after a move (see below) | x5 (J column) | x5 (J column) | x1.8 to 2.7; x4.1 | x1.4 to 1.5; x6.7 |
+| ms/update in quiet phases | 10.4 -> 5.1 | 12.2 -> 6.2 | 12.8 -> 9.8 | 13.9 -> 10.5 |
+| settled J (150 more state updates) | 5.6781 -> 5.6580 | 4.7114 -> 4.6993 | 4.4168 -> 4.4196 | 4.5079 -> 4.5076 |
+| time to the same objective of the design: opening; after a move (see below) | x5; x4 or more (J column) | x5; x4 or more (J column) | x1.8 to 2.7; x1.6 | x1.4 to 1.5; x4.8 |
 | page, headless Chromium: updates/s on the full grid | | 24 -> 68 to 118 | | 24 -> 54 to 74 |
 | page: frames/s | | 24 to 27 -> 58 to 60 | | 24 to 31 -> 52 to 62 |
-| page, during a 2 s drag of the load: frames/s; updates/s | | 18 to 28 -> 58 to 62; 13 to 25 -> 147 to 362 | | |
+| page, during a 2 s drag of the load: frames/s; updates/s | | 18 to 28 -> 58 to 62; 13 to 25 -> 134 to 360 | | |
 
-(Wall-clock of the baseline: its whole run of three sessions with start-up and settling took 81 / 83 / 85 / 124 s,
-the entry's 18 / 21 / 25 / 27 s; the per-session figures of the baseline are estimates from those, the entry's are
-measured by the tool.)
+(Wall-clock of the baseline: its whole run of three sessions with start-up and settling took 81 / 83 / 85 / 124 s;
+the per-session figures of the baseline are estimates from those, the entry's are measured by the tool.)
 
-Designs: the same topologies as the baseline on base, corners and footbridge, and on all four scenes at the end of
-the opening. The deck's layout after its load drag differs (unequal arches instead of two equal ones, at a lower
-objective); see the stills under "Measurements" and the setting that avoids it.
+Designs: the same topologies as the baseline on all four scenes, at the end of the opening and at the end of the
+sessions (stills under "Measurements"). The geometric mean over the 24 checkpoints of the primary metric as it is
+written is 23; read more strictly it is 5 to 6.5 (see "The primary metric, and a caveat about it").
 
 Two things are behind this, and they are independent:
 
@@ -43,13 +42,15 @@ scheme with the entry's dispatches, to separate A from B (table under "Measureme
 
 ### A. Update scheme
 
-1. **The half-resolution grid takes over when the controls move** (`SolverParams::coarseOnMove`, demos: 100).
+1. **The half-resolution grid takes over when the controls move** (`SolverParams::coarseOnMove`, demos: 40).
    On the coarse grid an update costs about a quarter and moves an interface twice as far in the domain. On
    `setLoad` / `setPrimitives` the coarse solver (the one that already runs the opening) takes the current design
    (means of 2x2x2 cells; under prescribed material the design that it covers) and the displacement at its nodes,
-   follows the moves, and runs until 100 updates have passed without a further move. Then the full grid takes over
+   follows the moves, and runs until 40 updates have passed without a further move. Then the full grid takes over
    exactly as after the opening. The display shows the coarse iterate meanwhile, each coarse cell as eight cells (as
-   during the opening): every frame is a real iterate.
+   during the opening): every frame is a real iterate. Why only 40: the coarse grid follows the drag and starts the
+   rearrangement, but the full grid decides the layout. Left to the coarse grid for longer, the layout becomes the
+   half-resolution problem's, which has fewer members (see "What I tried and dropped").
 2. **The opening on the coarse grid is 200 updates** instead of 100.
 3. **A better hand-back** (`takeoverSharpen`, `takeoverScale`): the interpolated coarse design gets its interfaces
    narrowed to the full grid's width (the equilibrium profile is logistic, so this is the pointwise map
@@ -138,58 +139,59 @@ cpp/build/ref/apps/topopt_solver_trace --scene footbridge --n 256 --runs 3 --set
 ## Measurements
 
 All on the local RTX 4070 Ti SUPER (NVIDIA 595.71), Dawn v20260911 (`cpp/build/ref`), 512x256x256, minima over three
-rounds, entry = 4941492. The hand-in commit adds options that are off in the demos (`sparseCoarseMasks`, `coarseAdaptTol`),
-a column `dpred` in the trace's tsv, a comment and this file; its four sessions are identical to the measured ones
-in every column but the times (checked). Baseline = 2beff76 binary with
-`--sparse 1 --coarse-start 100`. Tables from `scratch/fable/contest/report.py fin3/base fin3/entry` (the tsv files
-and logs are in `scratch/fable/contest/fin3/`; `fin/` and `fin2/` hold two earlier rounds of earlier commits).
+rounds. Entry = 2d9c0b1 (the hand-in commit differs from it in this file only); baseline = 2beff76 binary with
+`--sparse 1 --coarse-start 100`. Tables from `scratch/fable/contest/report.py fin3/base fin_om40/entry` (tsv files
+and logs in `scratch/fable/contest/`; `fin/`, `fin2/` and `fin3/entry` hold rounds of earlier commits, which ran 100
+coarse updates after a move).
 
 | | base | corners | deck | footbridge |
 | --- | --- | --- | --- | --- |
-| session, GPU s: baseline -> entry | 7.06 -> 2.91 (x2.43) | 8.65 -> 3.63 (x2.38) | 10.60 -> 5.18 (x2.05) | 17.97 -> 5.63 (x3.19) |
+| session, GPU s: baseline -> entry | 7.06 -> 3.06 (x2.31) | 8.65 -> 3.81 (x2.27) | 10.60 -> 6.18 (x1.72) | 17.97 -> 7.07 (x2.54) |
 | 2beff76 scheme with the entry's dispatches (`--baseline`), GPU s | 6.71 | 8.34 | 10.53 | 17.60 |
-| entry: wall time of the session, s | 2.98 | 3.71 | 5.29 | 5.76 |
-| settled J (150 more state updates) | 5.6781 -> 5.6507 | 4.7114 -> 4.6940 | 4.4168 -> 4.3118 | 4.5079 -> 4.4970 |
-| updates with a closed gate | 15 -> 28 | 36 -> 56 | 114 -> 133 | 180 -> 219 |
-| entry: updates on the coarse grid / without a state step | 312 / 251 of 700 | 312 / 188 of 700 | 312 / 9 of 700 | 638 / 20 of 950 |
-| GPU s of the scripted drag(s) | 0.36 -> 0.06 | 0.34 -> 0.06 | 0.36 -> 0.06 | 1.64 -> 0.26; 1.67 -> 0.24; 1.61 -> 0.26 |
+| entry: wall time of the session, s | 3.13 | 3.90 | 6.30 | 7.23 |
+| settled J (150 more state updates) | 5.6781 -> 5.6580 | 4.7114 -> 4.6993 | 4.4168 -> 4.4196 | 4.5079 -> 4.5076 |
+| updates with a closed gate | 15 -> 28 | 36 -> 56 | 114 -> 170 | 180 -> 245 |
+| entry: updates on the coarse grid / without a state step | 252 / 291 of 700 | 252 / 232 of 700 | 252 / 22 of 700 | 482 / 16 of 950 |
+| GPU s of the scripted drag(s) | 0.36 -> 0.06 | 0.34 -> 0.06 | 0.36 -> 0.06 | 1.64 -> 0.26; 1.67 -> 0.23; 1.61 -> 0.26 |
 | ms/update during the drag(s) | 27.7 -> 4.6 | 26.0 -> 4.3 | 27.3 -> 4.5 | 29.8 -> 4.8; 30.3 -> 4.3; 29.4 -> 4.7 |
-| ms/update in quiet phases (mean) | 10.39 -> 5.15 | 12.15 -> 6.41 | 12.80 -> 10.01 | 13.89 -> 10.40 |
+| ms/update in quiet phases (mean) | 10.39 -> 5.14 | 12.15 -> 6.15 | 12.80 -> 9.77 | 13.89 -> 10.51 |
 
 (The baseline's base session measured 6.96, 7.20 and 7.06 s in three rounds of three; the other scenes repeated
-within 1%.)
+within 1%. The deck's settled J is 0.06% above the baseline's, the others are below.)
 
 The second row says how the factor splits: the 2beff76 binary measures its own scheme 2 to 7% slower than the same
 scheme costs on a busy GPU, so in GPU time nearly all of the factor is the update scheme (A). In wall-clock time the
 dispatches (B) are the larger part: the 2beff76 scheme with indirect dispatches took 33.3 s for the corners session
-in the entry's tool (one round), with guarded dispatches 8.5 s, the entry 4.0 s.
+in the entry's tool (one round), with guarded dispatches 8.5 s, the entry 3.9 s.
 
 Where the entry's GPU time goes (kind of update: count x median ms):
 
 | | base | corners | deck | footbridge |
 | --- | --- | --- | --- | --- |
-| coarse grid | 284 x 2.6 | 256 x 2.6 | 218 x 2.6 | 459 x 2.8 |
-| coarse grid, closed gate (two state steps) | 28 x 4.7 | 56 x 4.7 | 94 x 4.4 | 179 x 5.0 |
-| full grid, sparse with state step | 127 x 7.1 | 187 x 8.8 | 308 x 9.7 | 226 x 10.1 |
-| full grid, sparse without state step | 251 x 3.4 | 188 x 3.9 | 9 x 4.1 | 20 x 4.1 |
-| full grid, sparse, gate closed | 0 | 0 | 39 x 7.4 | 40 x 7.8 |
-| full grid, dense | 10 x 19.0 | 13 x 19.1 | 32 x 19.1 | 26 x 20.6 |
+| coarse grid | 224 x 2.6 | 196 x 2.6 | 170 x 2.6 | 313 x 2.8 |
+| coarse grid, closed gate (two state steps) | 28 x 4.7 | 56 x 4.7 | 82 x 4.4 | 169 x 5.0 |
+| full grid, sparse with state step | 146 x 7.1 | 202 x 8.8 | 292 x 10.0 | 332 x 10.3 |
+| full grid, sparse without state step | 291 x 3.4 | 232 x 3.9 | 22 x 4.2 | 16 x 4.1 |
+| full grid, sparse, gate closed | 0 | 0 | 88 x 8.7 | 76 x 8.4 |
+| full grid, dense | 11 x 19.0 | 14 x 19.1 | 46 x 19.0 | 44 x 20.6 |
 
 J at equal accumulated GPU time, baseline / entry (c: the value is the coarse grid's; -: the next move has begun):
 
 | | 0.25 s | 0.5 s | 1.0 s | 2.0 s | 3.0 s |
 | --- | --- | --- | --- | --- | --- |
-| base, opening | 5.846 / 5.799c | 6.076 / 5.664c | 5.712 / 5.624 | 5.677 / - | 5.653 / - |
-| base, after the load drag | 5.753 / 5.687c | 5.742 / 5.662 | 5.725 / 5.656 | 5.701 / - | 5.685 / - |
+| base, opening | 5.846 / 5.799c | 6.076 / 5.663c | 5.712 / 5.624 | 5.677 / - | 5.653 / - |
+| base, after the load drag | 5.753 / 5.686 | 5.742 / 5.678 | 5.725 / 5.667 | 5.701 / - | 5.685 / - |
 | corners, opening | 4.878 / 4.831c | 4.884 / 4.714c | 4.735 / 4.673 | 4.704 / - | 4.694 / - |
-| corners, after the load drag | 6.974 / 4.726c | 4.923 / 4.698 | 4.762 / 4.694 | 4.748 / - | 4.725 / - |
+| corners, after the load drag | 6.974 / 4.719 | 4.923 / 4.714 | 4.762 / 4.705 | 4.748 / 4.694 | 4.725 / - |
 | deck, opening | 4.259 / 4.240c | 4.530 / 4.230c | 4.319 / 4.316 | 4.311 / 4.305 | 4.310 / - |
-| deck, after the pad drag | 45.573 / 4.446c | 5.037 / 4.320 | -20.040 / 4.430 | 5.721 / 4.372 | 4.578 / 4.305 |
+| deck, after the pad drag | 45.573 / 9.643 | 5.037 / 5.365 | -20.040 / 5.064 | 5.721 / 4.497 | 4.578 / 4.447 |
 | footbridge, opening | 4.023 / 4.014c | 4.219 / 4.004c | 4.060 / - | 4.056 / - | - / - |
-| footbridge, after the S-curve drag | 4.230 / 4.088c | 4.190 / 4.144 | 4.136 / - | 4.141 / - | - / - |
-| footbridge, after the box push | 8.111 / 4.490c | -0.612 / 4.535 | 5.643 / 4.516 | 4.619 / 4.504 | 4.571 / 4.500 |
+| footbridge, after the first handle drag | 4.143 / 4.125 | 4.124 / 4.098 | 4.091 / - | - / - | - / - |
+| footbridge, after the S-curve drag | 4.230 / 4.155 | 4.190 / 4.145 | 4.136 / - | 4.141 / - | - / - |
+| footbridge, after the box push | 8.111 / 4.764 | -0.612 / 4.618 | 5.643 / 4.554 | 4.619 / 4.526 | 4.571 / 4.512 |
 
-(The baseline's 45.573, -20.040 and -0.612 are J estimates of an unconverged state after a move.)
+(The baseline's 45.573, -20.040 and -0.612 and the entry's 9.643 are J estimates of an unconverged state after a
+move.)
 
 ### The primary metric, and a caveat about it
 
@@ -202,9 +204,9 @@ J at equal accumulated GPU time, baseline / entry (c: the value is the coarse gr
 
 | checkpoint | target J | baseline: time of that update | baseline: first J <= target | entry: first J <= target | entry: J <= target from then on |
 | --- | --- | --- | --- | --- | --- |
-| base, opening, update 100 | 5.7576 | 0.364 s | 0.364 s | 0.291 s | 0.291 s |
-| base, opening, update 200 | 5.6898 | 1.558 s | 1.558 s | 0.414 s | 0.414 s |
-| base, opening, update 348 | 5.6506 | 3.133 s | 3.133 s | 0.585 s | 0.585 s |
+| base, opening, update 100 | 5.7576 | 0.364 s | 0.364 s | 0.290 s | 0.290 s |
+| base, opening, update 200 | 5.6898 | 1.558 s | 1.558 s | 0.413 s | 0.413 s |
+| base, opening, update 348 | 5.6506 | 3.133 s | 3.133 s | 0.584 s | 0.584 s |
 | base, move ending 362, +60 | 5.7344 | 0.686 s | 0.686 s | 0.028 s | 0.028 s |
 | base, move ending 362, +120 | 5.7163 | 1.312 s | 1.312 s | 0.080 s | 0.080 s |
 | corners, opening, update 100 | 4.7860 | 0.431 s | 0.416 s | 0.328 s | 0.346 s |
@@ -213,22 +215,22 @@ J at equal accumulated GPU time, baseline / entry (c: the value is the coarse gr
 | corners, move ending 362, +60 | 4.7657 | 1.165 s | 0.046 s | 0.062 s | 0.062 s |
 | corners, move ending 362, +120 | 4.7500 | 1.899 s | 0.046 s | 0.094 s | 0.094 s |
 | deck, opening, update 100 | 4.2364 | 0.383 s | 0.296 s | 0.258 s | never (a coarse-grid value) |
-| deck, opening, update 200 | 4.3112 | 2.145 s | 0.201 s | 0.177 s | 1.101 s |
+| deck, opening, update 200 | 4.3112 | 2.145 s | 0.201 s | 0.177 s | 1.100 s |
 | deck, opening, update 348 | 4.3080 | 3.938 s | 0.209 s | 0.184 s | never before the move at 350 (see below) |
-| deck, move ending 362, +60 | 6.7365 | 1.697 s | 0.374 s | 0.038 s | 0.101 s |
-| deck, move ending 362, +120 | 4.5484 | 3.094 s | 0.374 s | 0.038 s | 0.698 s |
+| deck, move ending 362, +60 | 6.7365 | 1.697 s | 0.374 s | 0.038 s | 0.381 s |
+| deck, move ending 362, +120 | 4.5484 | 3.094 s | 0.374 s | 0.038 s | 1.700 s |
 | footbridge, opening, update 100 | 4.0101 | 0.397 s | 0.397 s | 0.294 s | never (a coarse-grid value) |
 | footbridge, opening, update 200 | 4.0555 | 2.064 s | 0.180 s | 0.156 s | 0.787 s |
 | footbridge, opening, update 228 | 4.0552 | 2.425 s | 0.180 s | 0.156 s | 0.787 s |
-| footbridge, move ending 284, +60 | 4.0862 | 1.334 s | 1.241 s | 0.003 s | (next move at 360) |
-| footbridge, move ending 284, +120 | 4.3464 | 3.016 s | 0.035 s | 0.003 s | (next move at 360) |
-| footbridge, move ending 414, +60 | 4.1279 | 1.294 s | 1.275 s | 0.005 s | (next move at 530) |
-| footbridge, move ending 414, +120 | 4.1481 | 2.429 s | 0.845 s | 0.005 s | (next move at 530) |
-| footbridge, move ending 584, +60 | 4.6663 | 1.831 s | 0.422 s | 0.010 s | 0.136 s |
-| footbridge, move ending 584, +120 | 4.5700 | 3.018 s | 0.422 s | 0.010 s | 0.427 s |
+| footbridge, move ending 284, +60 | 4.0862 | 1.334 s | 1.241 s | 0.003 s | not before the next move |
+| footbridge, move ending 284, +120 | 4.3464 | 3.016 s | 0.035 s | 0.003 s | not before the next move |
+| footbridge, move ending 414, +60 | 4.1279 | 1.294 s | 1.275 s | 0.003 s | not before the next move |
+| footbridge, move ending 414, +120 | 4.1481 | 2.429 s | 0.845 s | 0.003 s | not before the next move |
+| footbridge, move ending 584, +60 | 4.6663 | 1.831 s | 0.422 s | 0.010 s | 0.331 s |
+| footbridge, move ending 584, +120 | 4.5700 | 3.018 s | 0.422 s | 0.010 s | 0.816 s |
 
-Geometric means of baseline / entry: 22.0 as the scoring is written (baseline's time of the update against the
-entry's first crossing, 24 checkpoints); 6.2 with the first crossing for both; 6.2 with "J stays below the target
+Geometric means of baseline / entry: 23.1 as the scoring is written (baseline's time of the update against the
+entry's first crossing, 24 checkpoints); 6.5 with the first crossing for both; 5.0 with "J stays below the target
 from then on" for both (17 checkpoints where that happens for the baseline; the entry misses one of them: the
 deck's J(348), see below). The small times after the moves are crossings on the coarse grid during or right after
 the drag.
@@ -245,29 +247,32 @@ of the three-round runs.
 | base, end of the opening (update 348) | 5.6504 (3.13 s) | 5.6188 (1.33 s) |
 | corners, end of the opening (348) | 4.6880 (3.75 s) | 4.6699 (1.65 s) |
 | deck, opening | 4.3247 (2.15 s, update 200); 4.3187 (2.75 s); 4.3120 (3.36 s); 4.3104 (3.66 s); 4.3093 (3.94 s, update 348) | 4.3368 (0.71 s); 4.3295 (0.88 s); 4.3197 (1.03 s); 4.3131 (1.61 s); 4.3107 (2.09 s, update 348) |
-| deck, after the pad drag (time from its end) | 6.7474 (1.66 s, +60 updates); 4.5790 (3.08 s, +120) | 4.6123 (0.55 s); 4.5247 (0.75 s); 4.4578 (0.97 s); 4.4005 (1.59 s); 4.3789 (2.02 s) |
+| deck, after the pad drag (time from its end) | 6.7474 (1.66 s, +60 updates); 4.5790 (3.08 s, +120) | 5.5846 (0.38 s); 5.1694 (0.92 s); 4.6465 (1.53 s); 4.5605 (1.97 s); 4.4793 (2.69 s); 4.4396 (3.58 s) |
 | footbridge, opening | 4.0876 (0.76 s); 4.0703 (1.13 s); 4.0646 (1.43 s); 4.0629 (1.75 s); 4.0624 (2.06 s, update 200); 4.0612 (2.43 s, update 228) | 4.0955 (0.70 s); 4.0698 (0.80 s); 4.0656 (0.93 s, update 228) |
-| footbridge, after the box push (time from its end) | 4.7136 (1.80 s, +60); 4.6019 (3.00 s, +120) | 4.5675 (0.44 s); 4.5524 (0.53 s); 4.5328 (0.76 s); 4.5150 (1.40 s) |
+| footbridge, after the box push (time from its end) | 4.7136 (1.80 s, +60); 4.6019 (3.00 s, +120) | 4.6524 (0.43 s); 4.6026 (0.63 s); 4.5704 (0.99 s); 4.5558 (1.44 s); 4.5307 (2.36 s) |
+| base, after the load drag | (J column: 5.7344 at 0.69 s, +60; 5.7163 at 1.31 s, +120) | 5.6908 (0.17 s); 5.6834 (0.33 s); 5.6749 (0.65 s) |
+| corners, after the load drag | (J column: 4.7657 at 1.17 s, +60; 4.7500 at 1.90 s, +120) | 4.7273 (0.20 s); 4.7188 (0.46 s); 4.7104 (0.87 s) |
 
 Read as time to the same objective: after a move the entry has a better design than the baseline's at +120 updates
-after 0.75 s instead of 3.08 s on the deck (x4.1) and after 0.44 s instead of 3.00 s on the footbridge (x6.7). On the
-openings of base and corners the entry is far below the baseline's J(348) at update 348, in 43% of the time. The
-openings of deck and footbridge are the weak points: on the deck the entry reaches a given J in 1.8 to 2.7 times
-less time and ends the opening 0.03% above the baseline's J(348) (2.09 s against 3.94 s); on the footbridge the
-factor is 1.4 to 1.5, and the entry does not get below the baseline's J(228) = 4.0612 before the first drag starts at
-update 230 (it is at 4.0656 there, after 0.93 s; with only 28 full-grid updates between its hand-back and that
-drag). A coarse opening of 120 updates instead of 200 would be better for the footbridge (4.0572 at update 228
-after 1.55 s) and worse for base and corners (5.6415 and 4.6871 at update 348 instead of 5.6188 and 4.6699): the
-coarse grid keeps finding better layouts there until update 200. I kept one length for all scenes.
+after 0.63 s instead of 3.00 s on the footbridge (x4.8), within 0.2 s instead of 1.3 to 1.9 s on base and corners,
+and after about 1.9 s instead of 3.08 s on the deck (x1.6: there the whole structure is rebuilt, and with 40 coarse
+updates after the move the full grid does most of that). On the openings of base and corners the entry is far below
+the baseline's J(348) at update 348, in 43% of the time. The openings of deck and footbridge are the weak points: on
+the deck the entry reaches a given J in 1.8 to 2.7 times less time and ends the opening 0.03% above the baseline's
+J(348) (2.09 s against 3.94 s); on the footbridge the factor is 1.4 to 1.5, and the entry does not get below the
+baseline's J(228) = 4.0612 before the first drag starts at update 230 (it is at 4.0656 there, after 0.93 s; with
+only 28 full-grid updates between its hand-back and that drag). A coarse opening of 120 updates instead of 200 would
+be better for the footbridge (4.0572 at update 228 after 1.55 s) and worse for base and corners (5.6415 and 4.6871
+at update 348 instead of 5.6188 and 4.6699). I kept one length for all scenes.
 
 Two more things about the J column of the trace:
 - The J of a state with an energy error underestimates the objective by that error. The entry lets the design move
   in sparse updates up to the gate's tolerance (1% of the compliance), where 2beff76 went dense above a quarter of
   it, so its J column swings more: on the deck's plateau between 4.304 and 4.311 around the baseline's flat 4.308.
 - Before point 7 of the update scheme, the measured error r.z sometimes jumped to 10 to 200 times the tolerance
-  for one sparse update (see there). Readings above 3 times the tolerance in sparse updates are now 1 of 388
-  full-grid updates on the deck and 3 of 312 on the footbridge (before: 6 and 7), none on base and corners; in a
-  stress session with an 80-update drag across the first hand-back two readings of 92 and 258 remain.
+  for one sparse update (see there). In the measured sessions such readings above 10 times the tolerance are left
+  in 3 of the deck's 448 full-grid updates (12, 15, 96) and 2 of the footbridge's 468 (18, 70), none on base and
+  corners; they now cost one sparse update each instead of three dense ones.
 
 ### The page (estimated from headless Chromium; a browser window was not measured)
 
@@ -289,9 +294,9 @@ down for 2 s after 330 updates, then released):
 | | 2beff76 | entry |
 | --- | --- | --- |
 | during the drag: frames/s | 18 to 28 | 58 to 62 |
-| during the drag: updates/s | 13 to 25 (full grid) | 147 to 362 (coarse grid) |
-| in the 4 s after the release: frames/s | 19 to 25 | 56 to 62 |
-| in the 4 s after the release: updates/s | 20 to 28 | 235 on the coarse grid for 0.5 s, then 98 to 122 on the full grid |
+| during the drag: updates/s | 13 to 25 (full grid) | 134 to 360 (coarse grid) |
+| in the 4 s after the release: frames/s | 19 to 25 | 54 to 62 |
+| in the 4 s after the release: updates/s | 20 to 28 | on the full grid within 0.5 s, 86 to 112 there |
 
 One change of the page itself is in these figures: its frame-rate window now starts when the scene is ready. Before,
 the first window included the frames of the set-up, which read as dropped frames and cut the GPU budget per frame
@@ -300,27 +305,29 @@ from 14 to about 11 ms for the first seconds of every scene.
 On a 128x64x64 grid with 16 updates per frame the page reaches about 800 updates/s: 1.2 ms of CPU and launch cost
 per update remain (about 200 direct dispatches).
 
-Stills, baseline left, entry right: the end of the opening in `scratch/fable/contest/stills/final/open_pairs.png`
-(the same topologies on all four scenes), the end of the sessions in `scratch/fable/contest/stills/final/all_pairs.png`
-(the same topologies on base, corners and footbridge).
+Stills, baseline left, entry right: the end of the opening in `scratch/fable/contest/stills/final/open_pairs.png`,
+the end of the sessions in `scratch/fable/contest/stills/final/all_pairs.png`. The topologies are the same on all
+four scenes at both times.
 
-**The deck differs after its load drag.** The baseline ends with two equal arches of about ten hangers each, the
-entry with unequal arches (the front one half as high, about seven hangers on it), at a settled J that is 2.4%
-lower. The coarse grid settles into that layout during the 100 updates after the move; it is the layout of the
-half-resolution problem (the 2beff76 solver run on a 256x128x128 grid ends the session with the same unequal arches:
-`scratch/fable/contest/stills/adapt/deck_256grid.png`), not something the hand-over adds. With fewer coarse updates
-after a move the deck comes out closer to the baseline's, and the sessions get slower (one round each; close-up of
-the deck in `scratch/fable/contest/stills/adapt/deck_closeup.png`: baseline, 60, 100):
+**How many coarse updates after a move.** That equivalence is why `coarseOnMove` is 40. Until 15:50 UTC the entry
+ran 100 coarse updates after a move, which is faster, but then the coarse grid settles the layout after a large
+move: the deck ended with unequal arches (the front one half as high, about seven hangers on it instead of ten) at
+a settled J 2.4% below the baseline's. That is the layout of the half-resolution problem, not something the
+hand-over adds: the 2beff76 solver run on a 256x128x128 grid ends the session with the same unequal arches
+(`scratch/fable/contest/stills/adapt/deck_256grid.png`; close-up of the deck for the baseline, 60 and 100 in
+`.../stills/adapt/deck_closeup.png`). Base, corners and footbridge kept their topologies with 100.
 
-| coarse updates after a move (`coarseOnMove`) | 40 | 60 | 100 (the entry) |
+| coarse updates after a move (`coarseOnMove`) | 40 (the entry) | 60 | 100 |
 | --- | --- | --- | --- |
-| sessions, GPU s: base / corners / deck / footbridge | 3.10 / 3.87 / 6.29 / 7.19 | 3.06 / 3.78 / 5.56 / 7.69 | 2.96 / 3.69 / 5.26 / 5.73 |
-| settled J | 5.6580 / 4.6994 / 4.4197 / 4.5076 | 5.6553 / 4.6984 / 4.3816 / 4.5108 | 5.6507 / 4.6940 / 4.3118 / 4.4970 |
+| sessions, GPU s: base / corners / deck / footbridge | 3.06 / 3.81 / 6.18 / 7.07 | 3.06 / 3.78 / 5.56 / 7.69 (one round) | 2.91 / 3.63 / 5.18 / 5.63 |
+| settled J | 5.6580 / 4.6993 / 4.4196 / 4.5076 | 5.6553 / 4.6984 / 4.3816 / 4.5108 | 5.6507 / 4.6940 / 4.3118 / 4.4970 |
 | the deck's arches after the drag | nearly equal, as the baseline's | the front one lower | the front one half as high |
+| time to the baseline's design at +120 updates after the move: deck / footbridge | x1.6 / x4.8 | | x4.1 / x6.7 |
 
-I kept 100: the layout has a lower objective and is no less detailed elsewhere, and 40 costs the footbridge a quarter
-of its speed (hand-backs between its three moves). If the deck's layout counts as a degradation, `--set
-coarseOnMove=40` (`DemoOptions::coarseOnMove`, `?move=40`) is the setting that avoids it.
+If the owner prefers the faster variant and accepts the deck's other layout, it is `DemoOptions::coarseOnMove = 100`
+(`--set coarseOnMove=100`, `?move=100`); its three-round measurements are in `scratch/fable/contest/fin3/entry`
+(report: `fin3/report.md`). The footbridge loses most with 40 because the full grid takes over between its three
+moves, which are 76 and 116 updates apart in the script.
 
 ## Checks (the hand-in commit, built from a clean worktree)
 
@@ -352,10 +359,12 @@ coarseOnMove=40` (`DemoOptions::coarseOnMove`, `?move=40`) is the setting that a
 - Deck and footbridge opening: the full grid takes over at 0.6 s and needs 20 to 50 updates to work off the
   difference between the coarse and the fine model (the coarse deck is one coarse cell thick). In time to the same
   objective the entry gains only 1.4 to 2.7 times there (see "The objective of the design itself").
+- After a large move the full grid does most of the rearrangement (that is the price of its layouts): on the deck
+  the time to the baseline's design at +120 updates is only 1.6 times shorter.
 - The first updates after a hand-back are dense and cost 20 to 40 ms each at 512: the page drops a few frames
-  there.
-- While the coarse grid runs, the picture is ribbed (blocks of 2x2x2 cells): for the drag and 100 updates after it
-  (about 0.3 s of GPU time at 512). `?coarseview=linear` (`DemoOptions::coarseShowLinear`) shows the same iterate
+  there, now after every drag that is followed by a pause of 40 updates.
+- While the coarse grid runs, the picture is ribbed (blocks of 2x2x2 cells): for the drag and 40 updates after it
+  (about 0.1 s of GPU time at 512). `?coarseview=linear` (`DemoOptions::coarseShowLinear`) shows the same iterate
   interpolated between the coarse cell centres instead, which looks smooth
   (`scratch/fable/contest/pageshots/cv_pair.png`: blocks left, interpolated right). It is off because the rules
   rule out smoothing; I read interpolating a coarse field for display as not being that, but it is the owner's call.
@@ -380,8 +389,8 @@ coarseOnMove=40` (`DemoOptions::coarseOnMove`, `?move=40`) is the setting that a
   the coarse grid settles into have fewer members than the full grid's: the cantilever ends with three holes instead
   of five, corners loses braces, the deck's two arches come out unequal
   (`scratch/fable/contest/stills/adapt/all_triples.png`: baseline, entry, adaptive). That is the degradation the
-  rules exclude, so both are off: the demos keep 200 coarse updates in the opening and 100 after a move, which give
-  the baseline's topologies on base, corners and footbridge. `coarseAdaptTol` stays in the code as an option
+  rules exclude, so both are off: the demos keep 200 coarse updates in the opening and 40 after a move, which give
+  the baseline's topologies on all four scenes. `coarseAdaptTol` stays in the code as an option
   (`?adapt=5e-4&coarse=400&move=300` on the page) with its readback (`Solver::pendingDecision`), in case the
   owner prefers those designs.
 - Coarse levels that hold their nodes outside the active set in sparse updates (`sparseCoarseMasks`, in the code
