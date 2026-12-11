@@ -94,6 +94,7 @@ int main(int argc, char** argv) {
     app::Gpu gpu = app::createGpu({.verbose = true});
     const topopt::Grid grid{2 * a.n, a.n, a.n};
     topopt::SolverParams params = app::solverParams(*sc);
+    params.deferShow = false;  // (this tool reads phi() between updates)
     if (a.f16 >= 0) params.f16Krylov = a.f16 != 0;
     params.sparse = a.sparse > 0;  // the tools measure the plain solver unless asked otherwise
     params.coarseStart = 0;

@@ -63,6 +63,7 @@ struct DemoOptions {
   int takeoverSharpen = 1;  // the full grid's start design: interfaces narrowed to its width (SolverParams::takeoverSharpen)
   bool takeoverScale = true;  // and its start displacement scaled to its energy minimum (SolverParams::takeoverScale)
   double coarseVoidStrip = 4; // the void beside a ribbon on the coarse grid, in its cells (SolverParams::coarseVoidStrip)
+  bool deferShow = true;      // the frontends call Solver::encodeShow once per frame (SolverParams::deferShow)
   // Sparse updates (SolverParams::sparsePeriod, sparseRebuild, sparseCalm). Large moves of the design happen on the
   // coarse grid now, so the full grid's sparse updates can be used more freely than the library's defaults do: a
   // dense update every 16th, the active set rebuilt after every 4th sparse update, and sparse whenever the gate is open.
@@ -85,7 +86,7 @@ inline topopt::SolverParams solverParams(const Scene& sc, topopt::SolverParams p
   p.sparse = demoOptions().sparse; p.coarseStart = demoOptions().coarseStart;
   p.coarseStart2 = demoOptions().coarseStart2; p.coarseOnMove = demoOptions().coarseOnMove;
   p.takeoverSharpen = demoOptions().takeoverSharpen; p.takeoverScale = demoOptions().takeoverScale;
-  p.coarseVoidStrip = demoOptions().coarseVoidStrip;
+  p.coarseVoidStrip = demoOptions().coarseVoidStrip; p.deferShow = demoOptions().deferShow;
   p.sparsePeriod = demoOptions().sparsePeriod; p.sparseRebuild = demoOptions().sparseRebuild; p.sparseCalm = demoOptions().sparseCalm;
   p.stateEvery = demoOptions().stateEvery;
   p.gateEnergy = demoOptions().gateEnergy;

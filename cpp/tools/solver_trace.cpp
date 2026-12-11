@@ -134,6 +134,7 @@ int main(int argc, char** argv) {
       else if (name == "sparseMaxActive") params.sparseMaxActive = v;
       else if (name == "sparseRebuild") params.sparseRebuild = int(v);
       else if (name == "stateEvery") params.stateEvery = int(v);
+      else if (name == "deferShow") params.deferShow = v != 0;
       else if (name == "stateSkipTol") params.stateSkipTol = v;
       else if (name == "voidMovesOnFullGrid") params.voidMovesOnFullGrid = v != 0;
       else if (name == "coarseVoidStrip") params.coarseVoidStrip = v;
@@ -295,6 +296,12 @@ int main(int argc, char** argv) {
                   st.vol, st.per, 100 * st.volFrac, st.res);
     }
     if (!a.dumpPhi.empty()) {
+      {  // (the design of a coarse grid that may still be running)
+        wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
+        solver->encodeShow(enc);
+        wgpu::CommandBuffer cb = enc.Finish();
+        gpu.device.GetQueue().Submit(1, &cb);
+      }
       const std::vector<float> phi = gpu.readAs<float>(solver->phi(), 0, grid.cells());
       app::writeFile(a.dumpPhi, phi.data(), phi.size() * 4);
     }
@@ -308,6 +315,7 @@ int main(int argc, char** argv) {
       td.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc;
       wgpu::Texture target = gpu.device.CreateTexture(&td);
       wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
+      solver->encodeShow(enc);
       renderer.setView(sc->cam, sc->load, sc->supports, sc->footbridge ? fb.viewExtras(false) : topopt::ViewExtras{});
       renderer.encodeTo(enc, target.CreateView(), wgpu::TextureFormat::RGBA8Unorm);
       wgpu::CommandBuffer cb = enc.Finish();

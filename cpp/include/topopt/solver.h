@@ -95,6 +95,10 @@ struct SolverParams {
   // material from growing up beside the ribbon: at 256x128x128 the footbridge grows an arch beside its deck when the
   // clearance box is pushed under it, which the 512x256x256 grid (strip of three of its cells) does not.
   double coarseVoidStrip = 0;
+  // While a coarse grid runs, every update is followed by a pass that writes its design into phi() (each coarse cell
+  // as eight cells). deferShow leaves that pass to encodeShow(), which a host calls once before it draws: several
+  // coarse updates per frame then cost one such pass.
+  bool deferShow = false;
   // How the full grid's start design is made from the coarse one at a takeover: 0 trilinear interpolation, 1 the
   // same with every interface narrowed to this grid's width at its place, 2 narrowed so that the integral of phi^2
   // across it (the material and stiffness of the member) is kept. See shaders/solver/upphi.wgsl.
@@ -189,6 +193,9 @@ class Solver {
   // Records what a moved load pad or changed regions need (one pass named "ctrl") if anything is pending. encodeStep
   // does this by itself; call it separately only to time it apart from the update.
   void encodeControls(const wgpu::CommandEncoder& encoder, const PassTimestamps& ts = nullptr);
+  // With SolverParams::deferShow: brings phi() up to date while a coarse grid runs (a pass named "show"; nothing
+  // otherwise). Call it after the frame's encodeStep calls, before anything reads phi().
+  void encodeShow(const wgpu::CommandEncoder& encoder, const PassTimestamps& ts = nullptr);
 
   // Asks for fresh statistics (asynchronous, one request in flight at most). stats() returns the latest ones that
   // arrived; statsSerial() increases with every arrival.

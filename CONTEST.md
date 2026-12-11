@@ -29,6 +29,10 @@ done**: large rearrangements of the design run on the half-resolution grid, and 
    do so. On base and corners this is 60 to 75% of the full-grid updates, each about half the work; the objective's
    course is the same to four digits (settled J base 5.6510 -> 5.6509, corners 4.6918 -> 4.6927).
 
+6. **The coarse design is written into the display field once per frame** (`deferShow`, `Solver::encodeShow`)
+   instead of after every coarse update (8% of a coarse update at 512). The frontends call `encodeShow` before they
+   draw; `topopt_solver_trace` does not draw, so its coarse updates no longer contain that pass.
+
 One adjustment of the coarse grid's regions, for equivalence of the designs (`coarseVoidStrip`, demos: 4): on the
 coarse grid the void kept above a ribbon reaches at least four coarse cells beyond the ribbon's edges. Without it the
 half-resolution grid grows an arch beside and above the footbridge deck when the clearance box is pushed under it (the

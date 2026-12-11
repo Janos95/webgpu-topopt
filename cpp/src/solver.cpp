@@ -265,6 +265,7 @@ struct Solver::Impl {
   bool coarsePhase = false;
   uint64_t coarseIter = 0, coarseDone = 0, coarseTarget = 0;
   bool detour = false, adoptPending = false;  // the coarse grid runs after a move of the controls / is about to
+  bool showPending = false;                   // deferShow: phi() does not show the coarse grid's latest update yet
   std::vector<Support> sceneSupports;
   wgpu::Buffer regUInit, downPadU;
 
@@ -1390,7 +1391,7 @@ struct Solver::Impl {
   }
   void startCoarse() {
     coarsePhase = false; coarseIter = 0; coarseDone = 0; coarseTarget = 0;
-    detour = false; adoptPending = false;
+    detour = false; adoptPending = false; showPending = false;
     if (!canCoarseStart()) { coarse.reset(); return; }
     // the coarse solver is kept for the next restart (its pipelines take longer to build than its buffers cost)
     if (!coarse) coarse = std::make_unique<Solver>(device, Grid{g.nx / 2, g.ny / 2, g.nz / 2}, coarseParams());
@@ -1781,7 +1782,8 @@ struct Solver::Impl {
     if (coarsePhase) {
       if (coarseIter < coarseTarget) {
         coarse->encodeStep(enc, ts);
-        encode(enc, {{"show", {opUpPhi(false)}}}, ts);
+        if (o.deferShow) showPending = true;
+        else encode(enc, {{"show", {opUpPhi(false)}}}, ts);
         coarseIter++;
         return;
       }
@@ -1792,6 +1794,15 @@ struct Solver::Impl {
     encode(enc, {{"state", pr.state}, {"stats", pr.stats}, {"design", pr.design}, {"update", pr.hier}}, ts);
     vIdx ^= 1;
     iter++;
+  }
+
+  // deferShow: brings phi() up to date with the coarse grid that is running (once per frame instead of per update)
+  void encodeShow(const wgpu::CommandEncoder& enc, const PassTimestamps& ts) {
+    if (!coarsePhase || !coarse) { showPending = false; return; }
+    coarse->encodeShow(enc, ts);
+    if (!showPending) return;
+    encode(enc, {{"show", {opUpPhi(false)}}}, ts);
+    showPending = false;
   }
 
   // one update with every kernel in a pass of its own (profiling)
@@ -1910,6 +1921,7 @@ void Solver::clearRegions() {
   if (d_->coarsePhase) d_->coarse->clearRegions();
 }
 void Solver::encodeControls(const wgpu::CommandEncoder& encoder, const PassTimestamps& ts) { d_->encodeControls(encoder, ts); }
+void Solver::encodeShow(const wgpu::CommandEncoder& encoder, const PassTimestamps& ts) { d_->encodeShow(encoder, ts); }
 
 void Solver::init() {
   Impl& s = *d_;

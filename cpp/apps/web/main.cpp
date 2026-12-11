@@ -245,6 +245,7 @@ void frame(double now) {
     if (a.solver->onCoarseGrid() != a.coarseNow) { frameGrid = k == 0 ? (a.coarseNow ? 0 : 1) : -1; kUsed = k + 1; break; }
   }
   a.encoded += kUsed;
+  a.solver->encodeShow(enc);
   a.renderer->setView(a.cam, a.load, a.scene->supports, a.fb ? a.fb->viewExtras(a.fbHighlight) : topopt::ViewExtras{});
   // the volume (display bytes, gradient, bricks, pyramid) is rebuilt only when phi changed; camera-only frames just march
   const bool volume = kUsed > 0 || a.needVolume;

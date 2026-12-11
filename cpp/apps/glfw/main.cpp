@@ -646,6 +646,7 @@ struct App {
     }
     solver->encodeControls(enc);
     for (uint32_t k = 0; k < kUsed; k++) solver->encodeStep(enc);
+    solver->encodeShow(enc);
     renderer->setView(cam, load, scene->supports, fb ? fb->viewExtras(drag.kind == 5 || (drag.kind == 0 && hover == 100)) : topopt::ViewExtras{});
     // the volume (display bytes, gradient, bricks, pyramid) is rebuilt only when phi changed; camera-only frames just march
     renderer->encodeToStorage(enc, imageView, wgpu::TextureFormat::RGBA8Unorm, kUsed > 0 || needVolume);

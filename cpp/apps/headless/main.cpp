@@ -211,6 +211,7 @@ int main(int argc, char** argv) {
         timer.begin(enc);
         solver.encodeStep(enc);
         if (render) {
+          solver.encodeShow(enc);
           renderer->setView(camAt(u), ld, sc->supports, extras);
           renderer->encodeTo(enc, targetView, wgpu::TextureFormat::RGBA8Unorm);
         }
@@ -288,6 +289,7 @@ int main(int argc, char** argv) {
       for (int rep = 0; rep < 12; rep++) {
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
         solver.encodeStep(enc, prof.hook());
+        solver.encodeShow(enc, prof.hook());
         renderer->setView(cam, loadAt(a.updates), sc->supports, extras);
         renderer->encodeTo(enc, targetView, wgpu::TextureFormat::RGBA8Unorm, true, prof.hook());
         for (const auto& [name, ms] : prof.finish(enc)) {
@@ -300,6 +302,7 @@ int main(int argc, char** argv) {
     }
     if (!a.png.empty()) {
       wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
+      solver.encodeShow(enc);
       renderer->setView(camAt(a.updates), loadAt(a.updates), sc->supports, extras);
       renderer->encodeTo(enc, targetView, wgpu::TextureFormat::RGBA8Unorm);
       submit(gpu, enc);
