@@ -151,15 +151,14 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   an update without a design step; the direction then starts afresh), and such a reading counts as mild for
   `sparseStay`. Without it this happened 6 times in 388 full-grid updates on the deck (readings of up to 169 times
   the tolerance), each followed by two dense updates.
-- `sparseCoarseMasks = n` (off in the demos): the cause of those over-estimates, treated at its root. A sparse state
-  step solves on the active nodes with all others held, but its multigrid correction comes from coarse levels that
-  know nothing of the held nodes. With `sparseCoarseMasks` the coarse levels 1 .. n hold their nodes outside the
-  active set as well in sparse updates (kernel `nodemaskc`; the V-cycle of the dense updates keeps the levels' own
-  masks, so the update program has two). With n = 1 the closed-gate updates on the full grid halve on the deck (39
-  -> 20 of 388) and drop to a third on the footbridge (40 -> 14 of 312), the over-estimates disappear, and corners
-  gets more updates without a state step (188 -> 222). The time to a given objective did not change measurably
-  (a sparse update costs 0.2 ms more, the sessions' GPU time changes by -4% to +1%), so the demos leave it off.
-  n = 3 is worse (84 closed-gate updates on the footbridge).
+- `sparseCoarseMasks = n` (demos: 1): the cause of those over-estimates, treated at its root. A sparse state step
+  solves on the active nodes with all others held, but its multigrid correction comes from coarse levels that know
+  nothing of the held nodes. With `sparseCoarseMasks` the coarse levels 1 .. n hold their nodes outside the active
+  set as well in sparse updates (kernel `nodemaskc`; the V-cycle of the dense updates keeps the levels' own masks,
+  so the update program has two). With n = 1 the gate closes far less often on the full grid (512x256x256 sessions:
+  deck 88 -> 67 closed-gate updates of 448, footbridge 76 -> 27 of 468), so that more updates move the design, and
+  corners gets more updates without a state step (232 -> 259). A sparse update costs 0.2 ms more; the sessions' GPU
+  time changes by -3% to +1%. n = 3 is worse on the footbridge.
 - `guardedDispatch` (on by default, also in the library): the solver decides on the GPU which kernels of an update
   run (the design passes behind the energy gate, a second state step, the dense or the sparse variants) and how many
   tiles the sparse ones cover: control kernels write a table of dispatch sizes. Dispatching from that table with
@@ -176,7 +175,7 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   each has one pipeline; kernels that nothing switches bind an entry larger than any dispatch.
   `guardedDispatch = false` gives the indirect dispatches back.
 - The demos run the opening as 200 updates at half the resolution, `coarseOnMove = 40`, both takeover options,
-  `coarseVoidStrip = 4`, `stateEvery = 3`, `sparseStay = 4`, `sparseRebuildRatio = 20`, and
+  `coarseVoidStrip = 4`, `stateEvery = 3`, `sparseStay = 4`, `sparseRebuildRatio = 20`, `sparseCoarseMasks = 1`, and
   looser sparse settings than the library's defaults (`sparsePeriod = 16`, `sparseRebuild = 4`, `sparseCalm = 1`,
   `sparseRings = 1`):
   since large moves of the design now happen on the coarse grid, the full grid only refines. `coarseStart2` is off

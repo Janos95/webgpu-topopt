@@ -93,6 +93,10 @@ struct DemoOptions {
   // residual says (2 to 8 is normal): the sign that the design has reached the edge of the set
   // (SolverParams::sparseRebuildRatio).
   double sparseRebuildRatio = 20;
+  // In sparse updates the first coarse level holds its nodes outside the active set too, like the full grid does
+  // (SolverParams::sparseCoarseMasks): the multigrid correction then fits the problem that the sparse state step
+  // solves, and the gate closes a third to half as often after a hand-back.
+  int sparseCoarseMasks = 1;
   // While the state's energy error is below a twentieth of the gate's tolerance, only every third update on the
   // full grid has a state step (SolverParams::stateEvery, stateSkipTol).
   int stateEvery = 3;
@@ -113,7 +117,8 @@ inline topopt::SolverParams solverParams(const Scene& sc, topopt::SolverParams p
   p.takeoverSharpen = demoOptions().takeoverSharpen; p.takeoverScale = demoOptions().takeoverScale;
   p.coarseVoidStrip = demoOptions().coarseVoidStrip; p.deferShow = demoOptions().deferShow; p.coarseShowLinear = demoOptions().coarseShowLinear;
   p.sparsePeriod = demoOptions().sparsePeriod; p.sparseRebuild = demoOptions().sparseRebuild; p.sparseCalm = demoOptions().sparseCalm;
-  p.stateEvery = demoOptions().stateEvery; p.sparseStay = demoOptions().sparseStay; p.sparseRebuildRatio = demoOptions().sparseRebuildRatio; p.sparseRings = demoOptions().sparseRings;
+  p.stateEvery = demoOptions().stateEvery; p.sparseStay = demoOptions().sparseStay; p.sparseRebuildRatio = demoOptions().sparseRebuildRatio;
+  p.sparseCoarseMasks = demoOptions().sparseCoarseMasks; p.sparseRings = demoOptions().sparseRings;
   p.gateEnergy = demoOptions().gateEnergy;
   return p;
 }

@@ -141,7 +141,7 @@ int main(int argc, char** argv) {
       params.sparse = true; params.coarseStart = 100; params.coarseStart2 = 0; params.coarseOnMove = 0;
       params.takeoverSharpen = 0; params.takeoverScale = false; params.coarseVoidStrip = 0; params.deferShow = false;
       params.sparsePeriod = lib.sparsePeriod; params.sparseRebuild = lib.sparseRebuild; params.sparseCalm = lib.sparseCalm;
-      params.stateEvery = 1; params.sparseStay = 0; params.sparseRings = lib.sparseRings; params.sparseRebuildRatio = 0; params.coarseAdaptTol = 0;
+      params.stateEvery = 1; params.sparseStay = 0; params.sparseRings = lib.sparseRings; params.sparseRebuildRatio = 0; params.coarseAdaptTol = 0; params.sparseCoarseMasks = 0;
     }
     int deckThick = 0;
     double hrFrac = 0, hrHeight = 0;
