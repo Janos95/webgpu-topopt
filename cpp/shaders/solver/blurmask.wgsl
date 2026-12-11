@@ -25,11 +25,43 @@ fn tiles(w: u32, c: u32, m: u32, ne: u32, s: u32, nt: u32) -> vec2u {
   return vec2u(min(lo / s, nt - 1u), min(hi / s, nt - 1u));
 }
 
+// the same for the cells [c0 - m, c0 + len - 1 + m]
+fn tilesAt(c0: u32, len: u32, m: u32, ne: u32, s: u32, nt: u32) -> vec2u {
+  let lo = u32(max(i32(c0) - i32(m), 0));
+  let hi = min(c0 + len - 1u + m, ne - 1u);
+  return vec2u(min(lo / s, nt - 1u), min(hi / s, nt - 1u));
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {
   let i = g.x + g.y * nw.x * 256u;
   if (i >= P.gx * P.gy * P.gz) { return; }
   let wx = i % P.gx; let wy = (i / P.gx) % P.gy; let wz = i / (P.gx * P.gy);
+#if BITS
+  // Flag BITS: SKIP[w] holds one bit per part of the workgroup's box that IS needed (0: none of it); the box is cut
+  // into (P.p2 & 255) x (P.p2 >> 8 & 255) x (P.p2 >> 16) equal parts along x, y, z, bit = (pz * ny + py) * nx + px.
+  let ns = vec3u(P.p2 & 255u, (P.p2 >> 8u) & 255u, (P.p2 >> 16u) & 255u);
+  let cs = vec3u(P.cx, P.cy, P.cz) / ns;
+  var bits = 0u;
+  for (var pz = 0u; pz < ns.z; pz++) {
+    let rz = tilesAt(wz * P.cz + pz * cs.z, cs.z, P.mz, P.nez, P.sz, P.ntz);
+    for (var py = 0u; py < ns.y; py++) {
+      let ry = tilesAt(wy * P.cy + py * cs.y, cs.y, P.my, P.ney, P.sy, P.nty);
+      for (var px = 0u; px < ns.x; px++) {
+        let rx = tilesAt(wx * P.cx + px * cs.x, cs.x, P.mx, P.nex, P.sx, P.ntx);
+        var hit = 0u;
+        for (var tz = rz.x; tz <= rz.y; tz++) {
+          for (var ty = ry.x; ty <= ry.y; ty++) {
+            let row = (tz * P.nty + ty) * P.ntx;
+            for (var tx = rx.x; tx <= rx.y; tx++) { hit |= FLAGS[row + tx]; }
+          }
+        }
+        if (hit != 0u) { bits |= 1u << ((pz * ns.y + py) * ns.x + px); }
+      }
+    }
+  }
+  SKIP[i] = bits;
+#else
   let rx = tiles(wx, P.cx, P.mx, P.nex, P.sx, P.ntx);
   let ry = tiles(wy, P.cy, P.my, P.ney, P.sy, P.nty);
   let rz = tiles(wz, P.cz, P.mz, P.nez, P.sz, P.ntz);
@@ -41,4 +73,5 @@ fn main(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: ve
     }
   }
   SKIP[i] = select(1u, 0u, hit != 0u);
+#endif
 }

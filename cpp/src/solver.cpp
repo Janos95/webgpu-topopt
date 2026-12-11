@@ -1020,8 +1020,10 @@ struct Solver::Impl {
         const auto gr = blurGroups(BLUR_AXIS[i]), ce = blurCells(BLUR_AXIS[i]);
         blurSkip[i] = buf(uint64_t(gr[0]) * gr[1] * gr[2] * 4);
         blurSkipU[i] = uniform(80);
+        // (parts of 16 cells inside a workgroup's box, a bit each: blurmask.wgsl with BITS)
+        const uint32_t parts = (ce[0] / 16) | (std::max(1u, ce[1] / 16) << 8) | (std::max(1u, ce[2] / 16) << 16);
         const uint32_t u[20] = {gr[0], gr[1], gr[2], BLUR_MARGIN[i][0], ce[0], ce[1], ce[2], BLUR_MARGIN[i][1], tDesign.ntx, tDesign.nty, tDesign.ntz,
-                                BLUR_MARGIN[i][2], 16, 16, std::min(lv.bz, 16u), 0, lv.nex, lv.ney, lv.nez, 0};
+                                BLUR_MARGIN[i][2], 16, 16, std::min(lv.bz, 16u), parts, lv.nex, lv.ney, lv.nez, 0};
         queue.WriteBuffer(blurSkipU[i], 0, u, sizeof u);
       }
       const auto gg = gradGroups();
@@ -1066,7 +1068,7 @@ struct Solver::Impl {
       const auto gr = blurGroups(BLUR_AXIS[i]);
       const uint64_t nwg = std::max<uint64_t>(1, (uint64_t(gr[0]) * gr[1] * gr[2] + 255) / 256);
       const uint32_t mx = uint32_t(std::min<uint64_t>(nwg, 32768));
-      out.push_back(named(opOf(pipe("blurmask", 0), {}, blurSkipU[i], {{1, tDesign.flags}, {2, blurSkip[i]}}, mx, ceilDiv(nwg, mx), 1), "blurmask @L0"));
+      out.push_back(named(opOf(pipe("blurmask", 0, {{"BITS", "1"}}), {}, blurSkipU[i], {{1, tDesign.flags}, {2, blurSkip[i]}}, mx, ceilDiv(nwg, mx), 1), "blurmask @L0"));
     }
     if (gradSkip) {
       const auto gg = gradGroups();

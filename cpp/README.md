@@ -167,7 +167,9 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   every workgroup that has no active design tile within the distance over which the step depends on that pass (the
   step reads the direction one cell beyond its tiles and every pass reaches 5 cells along its axis: 1 cell for the
   last pass, up to (6, 6, 11) cells for the second; kernel `blurmask` marks the workgroups when the active set is
-  rebuilt, and `blur` with `TMASK` reads the marks in updates whose design step runs on the tiles). The design step gets the same values: the traces of the four demo sessions at
+  rebuilt, and `blur` with `TMASK` reads the marks in updates whose design step runs on the tiles; the marks are a
+  bit per part of 16 cells of the workgroup's cells (`blurmask` with `BITS`), and a thread reads and writes only for
+  the parts that are needed). The design step gets the same values: the traces of the four demo sessions at
   512x256x256 are identical in every column but the time, and so are the final designs. Per sparse update this saves
   0.6 ms on the cantilever (19% of the tiles active) and about 0.2 ms on the other scenes.
 - With `sparseBlurMask` the gradient pass itself is limited in the same way (margins (6, 11, 11) cells). It also
