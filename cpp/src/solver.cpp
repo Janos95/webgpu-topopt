@@ -292,7 +292,7 @@ struct Solver::Impl {
   // (bjac.wgsl, LSKIP); 2 it has none but the buffers hold other values. A dense state step turns every 0 into 2, a
   // rebuild of the active set makes a tile that is no longer active 2, and a sparse state step, which runs the
   // tiles in state 2 once more, turns every 2 into 0.
-  Tiling tL1, tL1R;
+  Tiling tL1, tL1R, tL1J;  // (block-Jacobi sweeps, residual + restriction, first sweep: each kernel has its own tiles)
   Op opTileMark(const Tiling& t, uint32_t from, uint32_t to) {
     return opThreads("tilemark", 0, {}, {U(t.count()), U(from), U(to), U(0)}, {{1, t.flags}}, t.count());
   }
@@ -1010,6 +1010,9 @@ struct Solver::Impl {
       mkFlags(tL1, {ceilDiv(l1.nnx, 15), ceilDiv(l1.nny, 15), ceilDiv(l1.nnz, l1.bz)}, {30, 30, 2 * int32_t(l1.bz)}, 0, -1);
       // residual + restriction: nodes [7 t, 7 t + 6] of level 2 (z: [bzC t, ...]), each from the nodes 2 c - 1 .. 2 c + 1 of level 1
       mkFlags(tL1R, {ceilDiv(l2.nnx, 7), ceilDiv(l2.nny, 7), ceilDiv(l2.nnz, l1.bzC)}, {28, 28, 4 * int32_t(l1.bzC)}, -2, 1);
+      // first sweep: nodes [16 t, 16 t + 15] of level 1 in one plane of z, or in a pair of planes when z is packed
+      const bool pairZ = l1.f16B || l1.f16X;
+      mkFlags(tL1J, {ceilDiv(l1.nnx, 16), ceilDiv(l1.nny, 16), pairZ ? l1.nnzP : l1.nnz}, {32, 32, pairZ ? 4 : 2}, 0, -1);
     }
     if (o.sparseBlurMask) {
       // (zero = "skip nothing" until the first activity pass has written the tile flags and these words)
@@ -1054,7 +1057,7 @@ struct Solver::Impl {
       out.push_back(named(opOf(pipe("tileflag", 0), {}, brickU, {{1, tl->U}, {2, tl == &tElemU ? DUb : Db}, {3, tl->flags}}, fx, ceilDiv(fw, fx), 1), "tileflag @L0"));
       out.push_back(named(opOf(pipe("tilelist", 0), {}, tl->U, {{3, tl->flags}, {4, COUNTS}, {5, tl->list}}, 1, 1, 1), "tilelist @L0"));
     }
-    for (Tiling* tl : {&tL1, &tL1R}) {
+    for (Tiling* tl : {&tL1, &tL1R, &tL1J}) {
       if (!tl->flags) continue;
       const uint32_t fw = ceilDiv(tl->count(), 256), fx = std::min(fw, 32768u);
       out.push_back(named(opOf(pipe("tileflag", 0, {{"DIRTY", "1"}}), {}, brickU, {{1, tl->U}, {2, Db}, {3, tl->flags}}, fx, ceilDiv(fw, fx), 1), "tileflag @L0"));
@@ -1133,12 +1136,15 @@ struct Solver::Impl {
   Op opJac0(uint32_t l, const wgpu::Buffer& B, const wgpu::Buffer& Y, double omega) {
     const Level& lv = levels[l];
     const bool usesPairZ = lv.f16B || lv.f16X;
+    const uint32_t gx = ceilDiv(lv.nnx, 16), gy = ceilDiv(lv.nny, 16);
+    const bool lskip = buildActive && l == 1 && bool(tL1J.flags);  // as in opBlkJacobi
     Words words = gridWords(lv);
-    for (const Word& w : {F(omega), U(0), U(0), U(0), F(0), U(0), U(0), U(0)}) words.push_back(w);
+    for (const Word& w : {F(omega), U(0), U(0), U(0), F(0), U(0), U(lskip ? gx : 0), U(lskip ? gy : 0)}) words.push_back(w);
     Binds binds{{1, B}, {2, lv.E}, {3, maskOf(l)}, {4, Y}};
     if (usesPairZ) binds.emplace_back(5, S);
-    return op3D("jac0", l, {{"F16_B", b01(lv.f16B)}, {"F16_Y", b01(lv.f16X)}}, words, binds, ceilDiv(lv.nnx, 16), ceilDiv(lv.nny, 16),
-                usesPairZ ? lv.nnzP : lv.nnz);
+    Flags flags{{"F16_B", b01(lv.f16B)}, {"F16_Y", b01(lv.f16X)}};
+    if (lskip) { flags.emplace_back("LSKIP", "1"); binds.emplace_back(6, tL1J.flags); }
+    return op3D("jac0", l, flags, words, binds, gx, gy, usesPairZ ? lv.nnzP : lv.nnz);
   }
 
   // block-Jacobi sweep Y = X + omega * blockdiag^-1 (B - K X), optionally after adding the prolonged coarse
@@ -1900,7 +1906,7 @@ struct Solver::Impl {
         if (tL1.flags) {
           // a sparse state step has zeroed the level-1 tiles that have no active node; a dense one writes other
           // values there (see tL1)
-          for (const Tiling* tl : {&tL1, &tL1R}) {
+          for (const Tiling* tl : {&tL1, &tL1R, &tL1J}) {
             st.push_back(wrapInd(opTileMark(*tl, 2, 0), IND_SPARSE));
             st.push_back(wrapInd(opTileMark(*tl, 0, 2), IND_DENSE));
           }
@@ -2070,7 +2076,7 @@ struct Solver::Impl {
       ensureSparse();
       writeBrickUniform();
       // (whatever happened may have run a state step outside the sparse program: the level-1 tiles are not zeroed)
-      for (const Tiling* tl : {&tL1, &tL1R}) if (tl->flags) ctrl.push_back(opTileMark(*tl, 0, 2));
+      for (const Tiling* tl : {&tL1, &tL1R, &tL1J}) if (tl->flags) ctrl.push_back(opTileMark(*tl, 0, 2));
       for (const Op& op : activityOps(true)) ctrl.push_back(op);
     }
     activityDirty = false;

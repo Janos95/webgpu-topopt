@@ -1,4 +1,5 @@
-// Solver kernel family 'jac0'. Flags: F16_B, F16_Y.
+// Solver kernel family 'jac0'. Flags: F16_B, F16_Y, LSKIP (as in bjac.wgsl: a workgroup without an active node whose
+// zeros Y already holds does nothing; P.p2, P.p3: workgroups along x and y).
 // The $-braced names are numeric parameters; cpp/src/solver.cpp sets both.
 struct SmoothU {
   nex: u32, ney: u32, nez: u32, nnx: u32,
@@ -20,6 +21,9 @@ struct SmoothU {
 @group(0) @binding(4) var<storage, read_write> Y: array<u32>;
 @group(0) @binding(5) var<storage, read> S: array<f32>;
 #endif
+#if LSKIP
+@group(0) @binding(6) var<storage, read> LFLAGS: array<u32>;
+#endif
 #include "solver/inc/f16.wgsl"
 #include "solver/inc/elasticity.wgsl"
 #include "solver/inc/element.wgsl"
@@ -38,6 +42,9 @@ fn ldEPair(ex: i32, ey: i32, ezEven: i32) -> vec2f {
 
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+#if LSKIP
+  if (LFLAGS[(wid.z * P.p3 + wid.y) * P.p2 + wid.x] == 0u) { return; }
+#endif
   let ix = i32(wid.x * 16u + lid.x);
   let iy = i32(wid.y * 16u + lid.y);
 #if !F16_Y

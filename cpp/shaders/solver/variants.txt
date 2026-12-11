@@ -143,3 +143,5 @@ resrest F16_B=1 F16_BC=1 F16_X=1 LSKIP=1
 resrest F16_B=0 F16_BC=0 F16_X=0 LSKIP=1
 tileflag DIRTY=1
 tilemark
+jac0 F16_B=1 F16_Y=1 LSKIP=1
+jac0 F16_B=0 F16_Y=0 LSKIP=1

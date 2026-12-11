@@ -128,9 +128,9 @@ scheme with the entry's dispatches, to separate A from B (table under "Measureme
    zeros there, on tiles of 30 x 30 x 32 cells of the full grid, in every sparse state step: 1.2 ms on the whole
    level. Now every such tile has a state on the GPU: once a sparse state step has zeroed it, its workgroups return
    at once, until a dense state step has written other values there or the tile has become active and inactive
-   again (`tileflag` with `DIRTY`, `tilemark`; `bjac` and `resrest` with `LSKIP`). The values that the active nodes
-   read are the same zeros; the traces, the designs and the settled J are unchanged. A sparse state step costs 0.4
-   to 0.7 ms less on every scene.
+   again (`tileflag` with `DIRTY`, `tilemark`; `bjac`, `resrest` and, since 18:40 UTC, `jac0` with `LSKIP`). The
+   values that the active nodes read are the same zeros; the traces, the designs and the settled J are unchanged. A
+   sparse state step costs 0.4 to 0.7 ms less on every scene.
 
 One adjustment of the coarse grid's regions, for equivalence of the designs (`coarseVoidStrip`, demos: 4): on the
 coarse grid the void kept above a ribbon reaches at least four coarse cells beyond the ribbon's edges. Without it the
@@ -200,7 +200,9 @@ rounds. Entry = the hand-in build; baseline = 2beff76 binary with `--sparse 1 --
 `fin*` folders hold rounds of earlier commits: `fin5/entry` is 0a870ef, the entry without points 10 to 14,
 `fin6/entry` b24c631, with point 10, and `fin7/entry` 70d9692, with points 10 and 11; their traces equal the
 hand-in's in every column but the time. `fin3/entry` has 100 coarse updates after a move, `fin_om40/entry` 40 and no
-point 8). The footbridge's figures are the better of two runs of three rounds of the hand-in build (6.42 and 6.47 s).
+point 8). The footbridge's figures are the better of two runs of three rounds (6.42 and 6.47 s). One change came
+after these tables, the first sweep of level 1 in point 14: with it the sessions measured 2.40 / 3.28 / 5.77 /
+6.39 s (two to three rounds each), 0.2 to 0.6% less than in the tables; traces and designs are again the same.
 
 | | base | corners | deck | footbridge |
 | --- | --- | --- | --- | --- |

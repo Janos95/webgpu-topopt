@@ -182,8 +182,8 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   state: 1 active; 2 not active, but the level's buffers hold other values there; 0 not active and zeroed. `bjac`
   and `resrest` with `LSKIP` return at once on tiles in state 0. A sparse state step turns 2 into 0 afterwards, a
   dense one 0 into 2 (`tilemark`), and a rebuild gives a tile that is no longer active 2. The first sweep (`jac0`)
-  still runs on the whole level. The kernels of the levels below level 1 are the same for the sparse and the dense
-  V-cycle and are dispatched once.
+  has tiles of its own (`tL1J`) and does the same. The kernels of the levels below level 1 are the same for the
+  sparse and the dense V-cycle and are dispatched once.
 - The rebuild of the active set makes the five tile lists in two steps: `tileflag` with a thread per tile, then
   `tilelist`, one workgroup that counts and writes the list (0.35 instead of 1.05 ms per rebuild at 512x256x256).
 - In the sparse solver the coarse multigrid levels follow the design only when a state step needs them (no option).
