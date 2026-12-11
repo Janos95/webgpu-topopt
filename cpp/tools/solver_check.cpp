@@ -74,7 +74,11 @@ int main(int argc, char** argv) {
         else if (k == "sparseCalm") params.sparseCalm = v;
         else if (k == "coarseStart") params.coarseStart = int(v);
         else if (k == "gateEnergy") params.gateEnergy = v;
-        else if (k == "innerSteps") params.innerSteps = int(v);
+        else if (k == "coarseStart2") params.coarseStart2 = int(v);
+        else if (k == "coarseOnMove") params.coarseOnMove = int(v);
+        else if (k == "takeoverSharpen") params.takeoverSharpen = int(v);
+        else if (k == "takeoverScale") params.takeoverScale = v != 0;
+        else if (k == "sparseRebuild") params.sparseRebuild = int(v);
         else throw std::runtime_error("unknown param " + k);
         if (solver) solver->setParams(params);
       } else if (cmd == "support") {

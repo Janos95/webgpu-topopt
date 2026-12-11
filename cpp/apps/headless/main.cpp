@@ -48,7 +48,7 @@ struct Args {
                "  --profile                     GPU ms per solver phase and renderer stage at the end\n"
                "  --sparse 0|1                  sparse updates while the state is calm (default 1)\n"
                "  --coarse-start N              the first N updates at half the resolution (default 200; 0: off)\n"
-               "  --coarse-move N               N updates at half the resolution after a move of the controls (default 60; 0: off)\n"
+               "  --coarse-move N               N updates at half the resolution after a move of the controls (default 100; 0: off)\n"
                "  --gate G                      relative energy error of the state below which the design moves (default 1e-2)\n"
                "  --png FILE                    still of the final design\n"
                "  --video FILE [--fps F] [--realtime] [--timing-runs R] [--orbit] [--ffmpeg PATH]\n"

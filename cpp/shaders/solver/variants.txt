@@ -114,13 +114,10 @@ sri MASK=0 SPARSE=1
 sri MASK=1 SPARSE=1
 sri MASK=2 SPARSE=1
 tcopyc SPARSE=1
-resrest F16_B=0 F16_BC=0 F16_X=1
-bjac DOT=1 F16_B=0 F16_X=1 F16_XC=0 F16_Y=1 PROLONG=1
-resrest F16_B=0 F16_BC=0 F16_X=1 SPARSE=1
-bjac DOT=1 F16_B=0 F16_X=1 F16_XC=0 F16_Y=1 PROLONG=1 SPARSE=1
 downphi MASK=0
 downphi MASK=1
 downphi MASK=2
 downv
 upphi MODE=sharp
 upphi MODE=sharpv
+vscale

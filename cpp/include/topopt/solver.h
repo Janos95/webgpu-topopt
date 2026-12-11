@@ -48,6 +48,9 @@ struct SolverParams {
   double gateEnergy = 1e-3;  // the design moves only while the relative energy error of the state is below this
   double scaleMax = 1;
   double sdsTau = 0.15;      // step scale of the smoothed-gradient direction
+  // Width of the direction's smoothing kernel relative to the standard one (in cells), and the factor that the
+  // coarse grid's kernel gets on top (0.5: the same width in domain units as on this grid).
+  double sdsWidth = 1, sdsWidthCoarse = 1;
   // Storage of the state solver's work vectors (search direction, preconditioned residual, coarse multigrid
   // vectors): true = scaled f16 pairs (half the memory traffic; what the standard scenes use), false = f32. Thin
   // prescribed plates under a distributed load (the footbridge) need f32: with f16 the Krylov iteration stalls.
@@ -68,7 +71,6 @@ struct SolverParams {
   double sparseCalm = 0.25;  // sparse updates only while the state's energy error is below this times the gate's tolerance
   double sparsePhiTol = 1e-3;
   int sparseRebuild = 1;     // the active set is rebuilt after every sparseRebuild-th sparse update of a series
-  int sparseGrace = 0;       // after a takeover from the coarse grid: this many updates are sparse although the state is not calm
   // Coarse-to-fine start: the first coarseStart updates after init() run on a grid of half the resolution (an eighth
   // of the cells, so they cost about a sixth); phi() shows that design, every coarse cell as eight cells. Then the
   // design and the displacement are interpolated to this grid and the updates continue here. 0: off. Needs grid
@@ -80,20 +82,16 @@ struct SolverParams {
   // Coarse grid on a move of the controls. A setLoad / setPrimitives while the full grid runs hands the current
   // design (averaged over 2x2x2 cells) and displacement to the half-resolution grid, which runs the updates until
   // coarseOnMove updates have passed without a further move; then the full grid takes over as after the opening.
-  // phi() shows the coarse design meanwhile. 0: off. Needs the same grid sizes as coarseStart.
+  // phi() shows the coarse design meanwhile. 0: off. Needs the same grid sizes as coarseStart. A setPrimitives that
+  // changes void regions only stays on the full grid (and ends a coarse phase that an earlier move started): where
+  // a void box cuts through the structure, the coarse grid reroutes it differently from the full grid.
   int coarseOnMove = 0;
   // How the full grid's start design is made from the coarse one at a takeover: 0 trilinear interpolation, 1 the
   // same with every interface narrowed to this grid's width at its place, 2 narrowed so that the integral of phi^2
   // across it (the material and stiffness of the member) is kept. See shaders/solver/upphi.wgsl.
   int takeoverSharpen = 0;
-  // Strong state step. When the gate is closed after the first state step of an update, the second step of that
-  // update solves multigrid level 1 with innerSteps conjugate-gradient iterations (each preconditioned by the V-cycle
-  // from level 1 down) instead of visiting it once: a two-grid cycle with a nearly exact coarse solve, which takes
-  // several times fewer steps on states that the plain V-cycle converges slowly (thin plates over void, a design
-  // step that changed the stiffness of a weakly supported structure). 0: off (the second step is a V-cycle step).
-  // With it the coarse multigrid levels hold f32 vectors (the inner iteration needs their precision). Fixed at
-  // construction.
-  int innerSteps = 0;
+  // At a takeover the interpolated displacement is scaled along itself to its energy minimum on the full grid.
+  bool takeoverScale = false;
 };
 
 // A prescribed region of the design, in domain units (height 1). Solid regions are held at phi = 1, void regions at
@@ -144,8 +142,7 @@ class Solver {
   Grid grid() const;
   const SolverParams& params() const;
 
-  // Changes parameters between updates (everything except nu, e0, f16Krylov and innerSteps, which are fixed at
-  // construction).
+  // Changes parameters between updates (everything except nu, e0 and f16Krylov, which are fixed at construction).
   // Takes effect with the next encodeStep; the design is kept.
   void setParams(const SolverParams& params);
 

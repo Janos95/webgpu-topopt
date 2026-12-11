@@ -72,9 +72,9 @@ otherwise the state solver stalls. The footbridge scene of the demos (`apps/comm
 deck through five draggable control points, a movable clearance box) is built from exactly this API; nothing about
 it is in the library.
 
-### Sparse updates and the coarse-to-fine start
+### Coarse grids and sparse updates
 
-Two options of `SolverParams` shorten the way to a design without changing its equations. Both are off by default in
+A few options of `SolverParams` shorten the way to a design without changing its equations. All are off by default in
 the library and on in the demos (`apps/common/scenes.h`). The demos also let the design move at a relative energy
 error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which the fingerprints of `tests/` use).
 
@@ -87,13 +87,33 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   the part of the energy error outside the active set exceeds `sparseVoidTol` times the gate's tolerance. (Frozen
   void displacement ties the structure to an artificial foundation; while the state is being re-converged after a
   move of the load or the regions, that slows the solve down instead of speeding it up.) The active set is rebuilt
-  on the GPU after a design step while sparse updates are in play; nothing is read back. `Stats::activeFraction`,
+  on the GPU before a series of sparse updates and after every `sparseRebuild`-th of them; nothing is read back. `Stats::activeFraction`,
   `sparseUpdates` and `denseUpdates` report what happened. The equations are those of the dense update.
 - `coarseStart = N`: the first N updates after `init()` run on a second solver of half the resolution (an eighth of
   the cells). `phi()` shows that design, each coarse cell as eight cells; then the design and the displacement are
   interpolated to the full grid, the prescribed regions and the load pad are imposed at full resolution, and the
-  updates continue there. `Stats::coarse` is true while the coarse grid runs. Needs grid sizes divisible by 8 (by 32
-  in x with regions); the coarse solver takes about an eighth of the memory on top.
+  updates continue there. `Stats::coarse` and `onCoarseGrid()` are true while a coarse grid runs. Needs grid sizes
+  divisible by 8 (by 32 in x with regions); the coarse solver takes about an eighth of the memory on top.
+  `coarseStart2 = M`: the first M of those run at a quarter of the resolution (the coarse solver's own coarse start).
+- `coarseOnMove = N`: large rearrangements of the design are far cheaper on the coarse grid: an update costs a
+  sixth and moves an interface twice as far. When `setLoad` / `setPrimitives` is called while the full grid runs,
+  the half-resolution grid takes the current design (the mean of 2x2x2 cells; under prescribed material the design
+  that it covers) and the displacement at its nodes, follows the moves, and runs until N updates have passed without
+  a further move. Then the full grid takes over exactly as after the opening.
+- `takeoverSharpen`, `takeoverScale`: how the full grid starts at a takeover. An interface of the coarse grid is
+  twice as wide in fine cells as the fine grid's own; its equilibrium profile is logistic, so the pointwise map
+  p -> p^2 / (p^2 + (1 - p)^2) narrows it to the fine width at its place (`takeoverSharpen = 1`). The interpolated
+  displacement is right in shape but belongs to a slightly stiffer discretization: `takeoverScale` multiplies it by
+  f.v / v.Kv, its energy minimum along itself, which usually leaves the gate open at the first update.
+  A `setPrimitives` that changes void regions only (a clearance box pushed through the design) stays on the full
+  grid and ends a coarse phase that an earlier move started: where the box cuts the structure, the half-resolution
+  grid reroutes it differently (it nucleates material at twice the distance; on the footbridge an arch beside the
+  deck appears, as it does when the whole session runs at 256x128x128).
+- The demos run the opening as 200 updates at half the resolution, `coarseOnMove = 100`, both takeover options, and
+  looser sparse settings than the library's defaults (`sparsePeriod = 16`, `sparseRebuild = 4`, `sparseCalm = 1`):
+  since large moves of the design now happen on the coarse grid, the full grid only refines. `coarseStart2` is off
+  in the demos: a quarter-resolution start reaches a given objective sooner and settles about 1% lower, but its
+  designs are visibly simpler (fewer members) than those that start at half the resolution.
 
 `tools/solver_trace.cpp` (`topopt_solver_trace`) records a scripted session per update (GPU time, gate, objective)
 and is what the numbers below were measured with; `tools/solver_profile.cpp` times every kernel of an update and
@@ -249,7 +269,9 @@ cpp/build/native/apps/glfw/topopt_window --scene footbridge --n 64 --selftest   
 
 `check.sh` runs the scripted sessions in `tests/cases/` (the four demo scenes at 64x32x32 for up to 300 updates, a
 load-pad drag, a spline drag and a clearance-box drag on the footbridge, regions next to a patch load, f16 and f32
-work vectors; the same kinds of session with sparse updates and with a coarse-to-fine start) and the recorder's 950
+work vectors; the same kinds of session with sparse updates and with a coarse-to-fine start; and three `_move`
+sessions with the demos' options: the opening at a quarter and half the resolution, a move of the load, the load pad
+and the footbridge's regions on the coarse grid, and the hand-back to the full grid) and the recorder's 950
 composited frames at 320x180, and compares hashes of the design, the scalar slots, the displacement and the frames
 with `tests/golden/`. The sessions without `sparse` and `coarseStart` are the ones that were bit-identical to the
 JavaScript solver; they pin the plain update, which the two options leave untouched. The fingerprints are exact, so they only hold on the

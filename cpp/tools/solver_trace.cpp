@@ -34,7 +34,7 @@ struct Args {
   uint32_t n = 256;
   int updates = -1, runs = 1, dragFrom = -1, dragTo = -1, k = 1, f16 = -1, sparse = -1, rings = -1, period = -1, settle = 0, window = 4;
   double calm = -1;
-  int coarseStart = -1, inner = -1, freezeAt = -1;
+  int coarseStart = -1, freezeAt = -1;
   double dragCy = 0.5, gate = -1, voidTol = -1;
   bool script = true;
   std::vector<std::pair<std::string, double>> sets;  // --set name=value: solver parameters by name
@@ -95,7 +95,6 @@ int main(int argc, char** argv) {
     else if (k == "--settle") a.settle = std::atoi(next());
     else if (k == "--calm") a.calm = std::atof(next());
     else if (k == "--coarse-start") a.coarseStart = std::atoi(next());
-    else if (k == "--inner") a.inner = std::atoi(next());
     else if (k == "--freeze-at") a.freezeAt = std::atoi(next());
     else if (k == "--set") { const std::string kv = next(); const size_t eq = kv.find('='); if (eq == std::string::npos) { std::fprintf(stderr, "--set name=value\n"); return 2; } a.sets.emplace_back(kv.substr(0, eq), std::atof(kv.c_str() + eq + 1)); }
     else if (k == "--sparse") a.sparse = std::atoi(next());
@@ -126,21 +125,24 @@ int main(int argc, char** argv) {
     if (a.calm >= 0) params.sparseCalm = a.calm;
     if (a.coarseStart >= 0) { params.coarseStart = a.coarseStart; params.coarseStart2 = std::min(params.coarseStart2, params.coarseStart); }
     if (a.gate > 0) params.gateEnergy = a.gate;
-    if (a.inner >= 0) params.innerSteps = a.inner;
+    int deckThick = 0;
     for (const auto& [name, v] : a.sets) {
       if (name == "sdsTau") params.sdsTau = v;
       else if (name == "scaleMax") params.scaleMax = v;
       else if (name == "mmMove") params.mmMove = v;
       else if (name == "sparseMaxActive") params.sparseMaxActive = v;
       else if (name == "sparseRebuild") params.sparseRebuild = int(v);
+      else if (name == "sdsWidth") params.sdsWidth = v;
+      else if (name == "sdsWidthCoarse") params.sdsWidthCoarse = v;
       else if (name == "coarseStart2") params.coarseStart2 = int(v);
       else if (name == "coarseOnMove") params.coarseOnMove = int(v);
       else if (name == "takeoverSharpen") params.takeoverSharpen = int(v);
-      else if (name == "sparseGrace") params.sparseGrace = int(v);
+      else if (name == "takeoverScale") params.takeoverScale = v != 0;
       else if (name == "sparseCalm") params.sparseCalm = v;
       else if (name == "sparsePeriod") params.sparsePeriod = int(v);
       else if (name == "eps") params.eps = v;
       else if (name == "sparsePhiTol") params.sparsePhiTol = v;
+      else if (name == "deckThickCells") deckThick = int(v);  // (experiment: the footbridge deck's thickness in cells)
       else { std::fprintf(stderr, "unknown parameter %s\n", name.c_str()); return 2; }
     }
     std::vector<std::unique_ptr<app::GpuTimer>> timers;
@@ -163,6 +165,7 @@ int main(int argc, char** argv) {
       std::unique_ptr<FootbridgeScript> script;
       if (sc->footbridge) {
         fb.cfg = app::defaultFootbridgeConfig(grid.lx(), grid.lz());
+        if (deckThick > 0) fb.cfg.deckThickCells = deckThick;
         script = std::make_unique<FootbridgeScript>(fb.cfg);
         if (a.script) script->at(0, fb.cfg.points, fb.cfg.clearBox);
         fb.rebuild(grid.ny);

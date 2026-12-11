@@ -43,7 +43,7 @@ constexpr uint32_t IND_DENSE = 3, IND_SPARSE = 4, IND_SYNC = 5;
 constexpr uint32_t IND_STEP_DENSE = 7, IND_STEP_SPARSE = 8;  // line search and design step on the whole grid / the active tiles
 constexpr uint32_t IND_ACT = 9;  // the rebuild of the active set after a design step
 constexpr uint32_t SL_SP_MODE = 200, SL_SP_END = 212;  // slots of shaders/solver/spmode.wgsl
-constexpr uint32_t SL_INNER = 600;  // 64 slots: dot products of the strong state step's inner iteration
+constexpr uint32_t SL_TAKEOVER = 680;  // 4 slots: f.v, f.v - v.K v, |r|^2 of the interpolated displacement at a takeover
 constexpr size_t MV_WORD = 9, NPARTS_WORD = 19;  // words of the design uniform block that some kernels reuse
 constexpr uint32_t MAX_PARTS = 1024, MAX_IND_SLOTS = 128;
 constexpr int CHEB_DEG0 = 1, CHEB_DEGC = 2;  // smoothing sweeps on level 0 / on the coarse levels
@@ -220,7 +220,6 @@ struct Solver::Impl {
   uint64_t allocated = 0;
   wgpu::Buffer vBufs[2], r, z, zTmp, pBufs[2], f, loadU, padU, padMoveU, padSave, E, K0, Ltri;
   wgpu::Buffer phi, AE, dX, dY, phiR, PART, PART_BIG, indBuf, indTable, S;
-  wgpu::Buffer X1, P1, Q1;  // level-1 vectors of the inner iteration of the strong state step (f32)
   uint64_t padSaveCap = 0;
   int vIdx = 0;
 
@@ -320,6 +319,19 @@ struct Solver::Impl {
     d.set("BZ_DESIGN_U", std::to_string(bzd) + "u").set("BZ_DESIGN", std::to_string(bzd));
     d.set("AE_SCALE", toPrecision(aeScale)).set("AE_INV_SCALE", toPrecision(1 / aeScale));
     d.set("SHARP_K", o.takeoverSharpen == 2 ? "2.718281828" : "1.0");
+    {
+      // weights of the direction's smoothing kernel: five passes of (a, 1 - 2a, a), a = 0.2 * sdsWidth^2 (the
+      // standard kernel as the literals that the reference implementation used)
+      static const char* kStd[6] = {"0.251757875", "0.207842304", "0.115494912", "0.0413614080", "0.00862617600", "0.000796262400"};
+      double w[11] = {0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0};
+      const double a = 0.2 * o.sdsWidth * o.sdsWidth;
+      for (int pass = 0; pass < 5; pass++) {
+        double n[11] = {};
+        for (int i = 1; i < 10; i++) n[i] = a * w[i - 1] + (1 - 2 * a) * w[i] + a * w[i + 1];
+        std::copy(n, n + 11, w);
+      }
+      for (int k = 0; k < 6; k++) d.set("KW_" + std::to_string(k), o.sdsWidth == 1 ? std::string(kStd[k]) : toPrecision(w[5 + k]));
+    }
     d.set("G_SCALE", toPrecision(gScale())).set("G_INV_SCALE", toPrecision(1 / gScale()));
     d.set("D_SCALE", toPrecision(dScale())).set("D_INV_SCALE", toPrecision(1 / dScale()));
     // elasticity constants of the modal element matrix
@@ -502,10 +514,8 @@ struct Solver::Impl {
       Level& lv = levels[l];
       lv.MASK = buf(lv.maskWords * 4);
       lv.f16E = l < L;
-      // (with the strong state step the coarse levels are f32: its inner iteration works on residuals that shrink)
-      const bool packCoarse = K() && o.innerSteps <= 0;
-      lv.f16B = l == 0 ? false : (packCoarse && l < L);
-      lv.f16X = l == 0 ? K() : (packCoarse && l < L);
+      lv.f16B = l == 0 ? false : (K() && l < L);
+      lv.f16X = l == 0 ? K() : (K() && l < L);
       if (l == 0) {
         lv.E = E;
       } else {
@@ -516,7 +526,6 @@ struct Solver::Impl {
         if (l < L) lv.xB = buf(vWords * Fb);
       }
     }
-    if (o.innerSteps > 0) { X1 = buf(levels[1].nVec * Fb); P1 = buf(levels[1].nVec * Fb); Q1 = buf(levels[1].nVec * Fb); }
     const Level& c = levels[L];
     Ltri = buf(c.ndof * (c.ndof + 1) / 2 * Fb);
     // design: phi always stays f32 (the renderer reads it; the line search needs exact values)
@@ -1168,46 +1177,6 @@ struct Solver::Impl {
     return bufs[0];
   }
 
-  // slot <- A . B for two f32 vectors of n floats
-  void opDotF32(Ops& out, const wgpu::Buffer& A, const wgpu::Buffer& B, uint64_t n, int slot) {
-    const uint32_t nparts = uint32_t(std::min<uint64_t>(MAX_PARTS, std::max<uint64_t>(1, (n + 255) / 256)));
-    out.push_back(op3D("red", 0, {}, {U(double(n)), U(0), U(0), U(0)}, {{1, PART}, {2, A}, {3, B}}, nparts, 1, 1));
-    Words sw{U(nparts), I(slot)};
-    for (int k = 1; k < 8; k++) sw.push_back(I(-1));
-    out.push_back(op3D("redfinal", 0, {}, sw, {{1, PART}, {2, S}}, 1, 1, 1));
-  }
-  // The strong cycle: as the V-cycle on level 0, but level 1 is solved with innerSteps iterations of conjugate
-  // gradients on K1 x = b1 (b1: the restricted residual), each preconditioned by the V-cycle from level 1 down.
-  // All level-1 vectors are f32. Returns nothing: the result is in dst, with the dots as in vcycleOps.
-  void strongCycleOps(Ops& out, const wgpu::Buffer& rhs, const wgpu::Buffer& dst, const VcOpts& v) {
-    Level& c1 = levels[1];
-    const uint64_t n1 = c1.nVec;
-    const int m = o.innerSteps;
-    const int sRZ = int(SL_INNER), sPQ = int(SL_INNER) + 32;  // r.z before iteration i, p.Kp of iteration i
-    if (!v.skipL0Jac0) out.push_back(opJac0(0, rhs, zTmp, w1));
-    out.push_back(opResidRestrict(0, zTmp, rhs, c1.b));
-    const wgpu::Buffer& b1 = c1.b;
-    wgpu::Buffer zb = vcycleFrom(out, 1, b1, dst, {});
-    opDotF32(out, b1, zb, n1, sRZ);
-    out.push_back(vec("copy", P1, zb, n1));
-    out.push_back(opZero(X1, n1));
-    for (int i = 0; i < m; i++) {
-      MatOpts mv;
-      out.push_back(opMat(1, false, P1, Q1, nullptr, mv));
-      opDotF32(out, P1, Q1, n1, sPQ + i);
-      out.push_back(vec("axpy", X1, P1, n1, 1, sRZ + i, -1, sPQ + i));
-      if (i + 1 == m) break;
-      out.push_back(vec("axpy", b1, Q1, n1, -1, sRZ + i, -1, sPQ + i));
-      zb = vcycleFrom(out, 1, b1, dst, {});
-      opDotF32(out, b1, zb, n1, sRZ + i + 1);
-      out.push_back(vec("xpby", P1, zb, n1, 1, sRZ + i + 1, -1, sRZ + i));
-    }
-    JacOpts j;
-    j.xc = X1;
-    j.doDotRZ = v.doDotRZ; j.sRZ = v.sRZ; j.sRR = v.sRR;
-    opBlkJacobi(out, 0, zTmp, rhs, dst, w1, j);
-  }
-
   // ---------------------------------------------------------------- design kernels
   std::array<uint32_t, 3> designGroups() const {
     const Level& lv = levels[0];
@@ -1410,6 +1379,7 @@ struct Solver::Impl {
     c.coarseStart = std::min(o.coarseStart2, o.coarseStart);  // its own opening on a quarter of this resolution
     c.coarseStart2 = 0;
     c.coarseOnMove = 0;
+    c.sdsWidth = o.sdsWidth * o.sdsWidthCoarse;
     c.sparse = false;
     c.loadPad = o.loadPad > 0 ? (o.loadPad + 1) / 2 : 0;
     return c;
@@ -1446,6 +1416,19 @@ struct Solver::Impl {
   // current design (the mean of 2x2x2 cells; under prescribed material the design that it covers) and displacement,
   // follows the moves, and runs until coarseOnMove updates have passed without a further move. Then the full grid
   // takes over exactly as after the opening. phi() shows the coarse design meanwhile, each coarse cell as eight cells.
+  // true when `prims` differs from the current primitives only in void regions (or not at all)
+  bool onlyVoidChanged(std::span<const Primitive> prims) const {
+    auto same = [](const Primitive& a, const Primitive& b) {
+      return a.kind == b.kind && a.role == b.role && a.a == b.a && a.b == b.b && a.r == b.r && a.t == b.t && a.flags == b.flags &&
+             a.headroom == b.headroom && a.headroomWidthFrac == b.headroomWidthFrac;
+    };
+    if (!useRegions || prims.size() != lastPrims.size()) return false;
+    for (size_t i = 0; i < prims.size(); i++) {
+      if (same(prims[i], lastPrims[i])) continue;
+      if (prims[i].role != Primitive::Role::Void || lastPrims[i].role != Primitive::Role::Void) return false;
+    }
+    return true;
+  }
   void controlsMoved() {
     if (coarsePhase) { if (detour) coarseIter = 0; return; }
     if (o.coarseOnMove > 0 && coarse && phase == InitPhase::Ready && (iter > 0 || coarseDone > 0)) adoptPending = true;
@@ -1537,19 +1520,22 @@ struct Solver::Impl {
                        {{1, coarse->displacement()}, {2, vBufs[vIdx]}, {3, lv.MASK}}, ceilDiv(lv.nnx, 64), lv.nny, lv.nnz));
     ops.push_back(interpOp());
     for (const Op& op : hierarchyOps(false)) ops.push_back(op);
+    if (o.takeoverScale) {
+      // the interpolated displacement, scaled along itself to its energy minimum on this grid: f.v and v.K v from the
+      // statistics kernel (which also gives the element energies), then one pass over v
+      const CgMeta none{0, 0, 0};
+      opVUpdateAEStats(ops, vBufs[vIdx], nullptr, vBufs[vIdx], 0, 0, SL_TAKEOVER, SL_TAKEOVER + 3, false, none);
+      ops.push_back(opThreads("vscale", 0, {}, {U(double(levels[0].nVec)), U(SL_TAKEOVER), U(SL_TAKEOVER + 1), U(0)}, {{1, S}, {2, vBufs[vIdx]}}, levels[0].nVec));
+    }
     // the search direction and the f16 scales start afresh, as after init
     writeFloats(S, SL_STATE + 48, {1, 0, 0});
     writeFloats(S, SL_DOBJ_DIRTY, {1});
     if (haveLoad && !useRibbonLoad) initDynScalesFromFy(lastFy);
     padMovePending = false; regionsPending = false;
     activityDirty = true;
-    if (o.sparse && o.sparseGrace > 0) {
-      // sparse updates right away: both displacement buffers hold the interpolated field, nothing is known to be
-      // wrong in the void, and the mode kernel waives the calm-state rule for sparseGrace updates
-      ops.push_back(vec("copy", vBufs[1 - vIdx], vBufs[vIdx], levels[0].nVec));
-      writeFloats(S, SL_SP_MODE, {0, 0});          // mode, updates since the last dense one
-      writeFloats(S, SL_SP_MODE + 4, {0});         // void error
-      writeFloats(S, SL_SP_MODE + 7, {1, float(o.sparseGrace)});  // synced, grace
+    if (o.sparse) {  // the first update on this grid is a dense one, whatever the mode was before
+      const std::vector<float> zeros(SL_SP_END - SL_SP_MODE, 0.0f);
+      queue.WriteBuffer(S, SL_SP_MODE * 4, zeros.data(), zeros.size() * 4);
       writeFloats(S, 161, {0});
     }
     encode(enc, {{"takeover", ops}}, ts);
@@ -1668,8 +1654,7 @@ struct Solver::Impl {
     {
       Ops st2;
       st2.push_back(opMat(0, true, vOut, r, f, residJac0()));
-      if (o.innerSteps > 0) strongCycleOps(st2, r, z, {true, int(rz), int(rr), true});
-      else vcycleOps(st2, r, z, {true, int(rz), int(rr), true});
+      vcycleOps(st2, r, z, {true, int(rz), int(rr), true});
       opCgXpbyDot(st2, rz, cg.sPrevRZ, cg.sPrevOpen, cg.sPR, pOut);  // in place, so pOut is current whether or not this ran
       opEnergyDot(st2, pOut, int(pq));
       st2.push_back(opSoaAxpy(vOut, pOut, cg.sPR, pq));
@@ -1882,8 +1867,8 @@ const SolverParams& Solver::params() const { return d_->o; }
 
 void Solver::setParams(const SolverParams& p) {
   Impl& s = *d_;
-  if (p.nu != s.o.nu || p.e0 != s.o.e0 || p.f16Krylov != s.o.f16Krylov || p.innerSteps != s.o.innerSteps)
-    throw std::invalid_argument("topopt::Solver: nu, e0, f16Krylov and innerSteps are fixed at construction");
+  if (p.nu != s.o.nu || p.e0 != s.o.e0 || p.f16Krylov != s.o.f16Krylov)
+    throw std::invalid_argument("topopt::Solver: nu, e0 and f16Krylov are fixed at construction");
   const bool padChanged = p.loadPad != s.o.loadPad;
   s.o = p;
   s.progs.clear();
@@ -1899,7 +1884,16 @@ void Solver::setLoad(const Load& load) {
   d_->controlsMoved();
 }
 void Solver::setPrimitives(std::span<const Primitive> primitives, const RegionOptions& options) {
+  // A move that changes void regions only (a clearance box pushed through the design) stays on the full grid: where
+  // the box cuts the structure, the half-resolution grid reroutes it differently from the full grid (it nucleates
+  // material at twice the distance; on the footbridge an arch beside the deck appears that the full grid never
+  // grows). Such a move also ends a coarse phase that an earlier move started.
+  const bool voidOnly = d_->onlyVoidChanged(primitives);
   d_->setPrimitives(primitives, options);
+  if (voidOnly) {
+    if (d_->coarsePhase && d_->detour) d_->coarseTarget = d_->coarseIter;
+    return;
+  }
   if (d_->coarsePhase) {
     const std::vector<Primitive> prims = d_->coarsePrims();
     d_->coarse->setPrimitives(prims, options);

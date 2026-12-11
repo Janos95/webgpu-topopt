@@ -56,10 +56,17 @@ inline const Scene* findScene(const std::string& key) {
 struct DemoOptions {
   bool sparse = true;     // sparse updates while the state is calm (SolverParams::sparse)
   int coarseStart = 200;  // updates of the opening that run at half the resolution (SolverParams::coarseStart)
-  int coarseStart2 = 0;   // of those, at a quarter of the resolution (SolverParams::coarseStart2)
-  int coarseOnMove = 60;  // updates at half the resolution after a move of the load or the regions (SolverParams::coarseOnMove)
+  // Of those, at a quarter of the resolution (SolverParams::coarseStart2). Off: it reaches the same objective sooner
+  // (and settles about 1% lower), but its designs are visibly simpler than those of an opening at half the resolution.
+  int coarseStart2 = 0;
+  int coarseOnMove = 100; // updates at half the resolution after a move of the load or the regions (SolverParams::coarseOnMove)
   int takeoverSharpen = 1;  // the full grid's start design: interfaces narrowed to its width (SolverParams::takeoverSharpen)
-  int sparsePeriod = 8, sparseRebuild = 1;  // SolverParams::sparsePeriod, sparseRebuild
+  bool takeoverScale = true;  // and its start displacement scaled to its energy minimum (SolverParams::takeoverScale)
+  // Sparse updates (SolverParams::sparsePeriod, sparseRebuild, sparseCalm). Large moves of the design happen on the
+  // coarse grid now, so the full grid's sparse updates can be used more freely than the library's defaults do: a
+  // dense update every 16th, the active set rebuilt after every 4th sparse update, and sparse whenever the gate is open.
+  int sparsePeriod = 16, sparseRebuild = 4;
+  double sparseCalm = 1.0;
   // The design moves while the relative energy error of the state is below this (SolverParams::gateEnergy). The
   // library's default is 1e-3; the demos take 1e-2: fewer updates in which the design waits for the state after a
   // step or a move of the load, and the designs it settles into are equivalent.
@@ -73,8 +80,8 @@ inline topopt::SolverParams solverParams(const Scene& sc, topopt::SolverParams p
   p.gamma = sc.gamma; p.volPenalty = sc.volPenalty; p.loadPad = sc.loadPad; p.f16Krylov = !sc.footbridge;
   p.sparse = demoOptions().sparse; p.coarseStart = demoOptions().coarseStart;
   p.coarseStart2 = demoOptions().coarseStart2; p.coarseOnMove = demoOptions().coarseOnMove;
-  p.takeoverSharpen = demoOptions().takeoverSharpen;
-  p.sparsePeriod = demoOptions().sparsePeriod; p.sparseRebuild = demoOptions().sparseRebuild;
+  p.takeoverSharpen = demoOptions().takeoverSharpen; p.takeoverScale = demoOptions().takeoverScale;
+  p.sparsePeriod = demoOptions().sparsePeriod; p.sparseRebuild = demoOptions().sparseRebuild; p.sparseCalm = demoOptions().sparseCalm;
   p.gateEnergy = demoOptions().gateEnergy;
   return p;
 }

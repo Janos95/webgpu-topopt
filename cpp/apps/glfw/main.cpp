@@ -9,7 +9,7 @@
 //                 [--platform x11|wayland]   window system (default: GLFW's choice)
 //                 [--present fifo|mailbox|immediate]   fifo (default) waits for the display's refresh
 //                 [--sparse 0|1] [--coarse-start N]    sparse updates (default 1); the first N updates at half the resolution (default 200)
-//                 [--coarse-move N]      N updates at half the resolution after a move of the controls (default 60)
+//                 [--coarse-move N]      N updates at half the resolution after a move of the controls (default 100)
 //                 [--gate G]             relative energy error of the state below which the design moves (default 1e-2)
 //
 // Every frame shows the optimizer's current iterate. Updates per frame follow the page's scheduler: at least one, more
