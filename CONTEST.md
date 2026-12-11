@@ -168,7 +168,7 @@ to the GPU time; they agree within 3%.
 cpp/tools/fetch_deps.sh all                      # once (Dawn, Dawn v20260911 for the fingerprints, ninja, emsdk)
 cmake -S cpp -B cpp/build/ref -G Ninja -DCMAKE_MAKE_PROGRAM=$PWD/cpp/third_party/tools/ninja \
       -DDawn_DIR=$PWD/cpp/third_party/dawn-v20260911.162847/lib64/cmake/Dawn && cmake --build cpp/build/ref
-cpp/tests/check.sh                               # 23 scripted sessions + recorder: all fingerprints match
+cpp/tests/check.sh                               # 24 scripted sessions + recorder: all fingerprints match
 cpp/tools/build_web.sh --check                   # cpp/web/ is up to date
 node cpp/tests/page_check.mjs 128                # page check passed
 
@@ -393,7 +393,7 @@ moves, which are 76 and 116 updates apart in the script.
 
 ## Checks (the hand-in commit, built from a clean worktree)
 
-- `cpp/tests/check.sh`: all 24 fingerprints match. The 17 of 2beff76 are unchanged; seven cases are new:
+- `cpp/tests/check.sh`: all 25 fingerprints match. The 17 of 2beff76 are unchanged; eight cases are new:
   `64x32x32_{base,deck,footbridge}_move` (coarse opening with a second level, coarse grid on moves, hand-back
   options, `stateEvery`, `coarseVoidStrip`, `sparseStay`, `sparseRings 1`, `sparseRebuildRatio`, `sparseCoarseMasks`),
   `128x64x64_base_sparse_cmask` (`sparseCoarseMasks`; also set in `64x32x32_footbridge_move`) and
@@ -401,7 +401,10 @@ moves, which are 76 and 116 updates apart in the script.
   `128x64x64_base_sparse_noblurmask` (`128x64x64_base_sparse` with `sparseBlurMask` off: the same fingerprints; all
   other sparse cases run with it), and `128x64x64_base_sparse_switch` (the sparse solver with updates that skip the
   state step, switched off after 150 updates: point 11's pending update of the coarse levels; fingerprints from the
-  commit before point 11).
+  commit before point 11), and `128x64x64_base_sparse_toggle` (the sparse solver with every demo option, switched
+  off and on twice with a move of the load in between: the states that points 11, 13 and 14 keep on the GPU;
+  fingerprints made with fcc84de, the build before points 10 to 14. Two more sessions of this kind, with other
+  update counts, moves and a 64x32x32 grid, gave the same hashes in both builds).
 - `cpp/tools/build_web.sh --check`: up to date. `node cpp/tests/page_check.mjs 128`: passed.
 - Page text: 3d.html describes the 200-update coarse opening, what is drawn while the coarse grid runs (its design
   interpolated linearly to the display grid, `?coarseview=blocks` for the blocks), the hand-back, the coarse grid on

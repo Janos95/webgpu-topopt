@@ -374,7 +374,9 @@ work vectors; the same kinds of session with sparse updates and with a coarse-to
 sessions with the demos' options: the opening at a quarter and half the resolution, a move of the load, the load pad
 and the footbridge's regions on the coarse grid, and the hand-back to the full grid; `128x64x64_base_sparse_noblurmask`
 is `128x64x64_base_sparse` without `sparseBlurMask` and has the same fingerprints; `128x64x64_base_sparse_switch`
-switches the sparse solver off after updates without a state step) and the recorder's 950
+switches the sparse solver off after updates without a state step, `128x64x64_base_sparse_toggle` switches it off
+and on with a move of the load in between; their fingerprints come from builds without the savings listed above)
+and the recorder's 950
 composited frames at 320x180, and compares hashes of the design, the scalar slots, the displacement and the frames
 with `tests/golden/`. The sessions without `sparse` and `coarseStart` are the ones that were bit-identical to the
 JavaScript solver; they pin the plain update, which the two options leave untouched. The fingerprints are exact, so they only hold on the
