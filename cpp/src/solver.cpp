@@ -43,6 +43,10 @@ constexpr uint32_t IND_DESIGN = 0, IND_DOBJ = 1, IND_STATE2 = 2;
 constexpr uint32_t IND_DENSE = 3, IND_SPARSE = 4, IND_SYNC = 5;
 constexpr uint32_t IND_STEP_DENSE = 7, IND_STEP_SPARSE = 8;  // line search and design step on the whole grid / the active tiles
 constexpr uint32_t IND_ACT = 9;  // the rebuild of the active set after a design step
+// the smoothing passes after the first: their axes, and how far (in cells) from the active design tiles the design
+// step depends on their output (shaders/solver/blurmask.wgsl)
+constexpr int BLUR_AXIS[5] = {1, 2, 0, 1, 2};
+constexpr uint32_t BLUR_MARGIN[5][3] = {{6, 6, 11}, {6, 6, 6}, {1, 6, 6}, {1, 1, 6}, {1, 1, 1}};
 // the parts of the first state step that both grids' variants share (off in an update that skips the state step), and
 // what such an update runs instead
 constexpr uint32_t IND_STATE1 = 10, IND_SKIP = 11;
@@ -261,6 +265,9 @@ struct Solver::Impl {
     uint32_t count() const { return ntx * nty * ntz; }
   };
   bool sparseReady = false, activityDirty = false;
+  // sparseBlurMask: for the smoothing passes 2 .. 6, one word per workgroup of the pass (1: no active design tile
+  // within the pass's margin, see blurmask.wgsl) and the uniform of the kernel that fills it
+  wgpu::Buffer blurSkip[5], blurSkipU[5];
   wgpu::Buffer brickU, Mb, Db, DUb, Dlast, MASKS, COUNTS, PART_STATS;
   // sparseCoarseMasks: the active-node masks of the coarse levels 1 .. n (index = level) and their small uniforms;
   // buildActive: the ops being built bind them instead of the levels' own masks
@@ -968,6 +975,17 @@ struct Solver::Impl {
     // cell tiles of the design step's line search and step
     mk(tDesign, 4, designGroups(), {16, 16, int32_t(std::min(lv.bz, 16u))}, {0, 0, 0}, {0, 0, 0});
     queue.WriteBuffer(COUNTS, 0, counts, sizeof counts);
+    if (o.sparseBlurMask) {
+      // (zero = "skip nothing" until the first activity pass has written the tile flags and these words)
+      for (int i = 0; i < 5; i++) {
+        const auto gr = blurGroups(BLUR_AXIS[i]), ce = blurCells(BLUR_AXIS[i]);
+        blurSkip[i] = buf(uint64_t(gr[0]) * gr[1] * gr[2] * 4);
+        blurSkipU[i] = uniform(80);
+        const uint32_t u[20] = {gr[0], gr[1], gr[2], BLUR_MARGIN[i][0], ce[0], ce[1], ce[2], BLUR_MARGIN[i][1], tDesign.ntx, tDesign.nty, tDesign.ntz,
+                                BLUR_MARGIN[i][2], 16, 16, std::min(lv.bz, 16u), 0, lv.nex, lv.ney, lv.nez, 0};
+        queue.WriteBuffer(blurSkipU[i], 0, u, sizeof u);
+      }
+    }
     writeBrickUniform();
     sparseReady = true;
   }
@@ -990,6 +1008,12 @@ struct Solver::Impl {
     for (Tiling* tl : {&tNode, &tElem, &tElemU, &tCoarse, &tDesign})
       out.push_back(named(opOf(pipe("tilelist", 0), {}, brickU, {{1, tl->U}, {2, tl == &tElemU ? DUb : Db}, {3, tl->flags}, {4, COUNTS}, {5, tl->list}}, 1, 1, 1),
                           "tilelist @L0"));
+    for (int i = 0; i < 5 && blurSkip[0]; i++) {
+      const auto gr = blurGroups(BLUR_AXIS[i]);
+      const uint64_t nwg = std::max<uint64_t>(1, (uint64_t(gr[0]) * gr[1] * gr[2] + 255) / 256);
+      const uint32_t mx = uint32_t(std::min<uint64_t>(nwg, 32768));
+      out.push_back(named(opOf(pipe("blurmask", 0), {}, blurSkipU[i], {{1, tDesign.flags}, {2, blurSkip[i]}}, mx, ceilDiv(nwg, mx), 1), "blurmask @L0"));
+    }
     return out;
   }
   Op opZero(const wgpu::Buffer& Y, uint64_t words) { return opThreads("zerou", 0, {}, {U(double(words)), U(0), U(0), U(0)}, {{1, Y}}, words); }
@@ -1290,6 +1314,18 @@ struct Solver::Impl {
     const Level& lv = levels[0];
     return {ceilDiv(lv.nex, 16), ceilDiv(lv.ney, 16), ceilDiv(lv.nez, std::min(lv.bz, 16u))};
   }
+  // workgroups of the smoothing pass along `axis` and the cells that one of them covers (blur.wgsl)
+  std::array<uint32_t, 3> blurGroups(int axis) const {
+    const Level& lv = levels[0];
+    if (axis == 0) return {ceilDiv(lv.nex, 256), lv.ney, lv.nez >> 1};
+    if (axis == 1) return {ceilDiv(lv.nex, 32), ceilDiv(lv.ney, 64), lv.nez >> 1};
+    return {ceilDiv(lv.nex, 32), lv.ney, ceilDiv(lv.nez, 64)};
+  }
+  static std::array<uint32_t, 3> blurCells(int axis) {
+    if (axis == 0) return {256, 1, 2};
+    if (axis == 1) return {32, 64, 2};
+    return {32, 1, 64};
+  }
   // cells that the design step must not move: 0 none, 1 the load pad (a box in a uniform), 2 the region mask
   int maskMode() const { return useRegions ? 2 : (useLoadPad() ? 1 : 0); }
   void bindMask(int mode, Binds& binds, Binds& extra) const {
@@ -1309,20 +1345,30 @@ struct Solver::Impl {
   }
   // one pass of the wide separable smoothing along `axis`; fuseScale: also apply the trust-region scaling;
   // applyMask: zero the direction in masked cells
-  Op opBlur1dWide(int axis, const wgpu::Buffer& X, const wgpu::Buffer& Y, bool fuseScale = false, bool applyMask = false) {
-    const Level& lv = levels[0];
+  // skip: the variant for updates whose design step runs on the active design tiles; workgroups marked in that
+  // buffer return at once (see blurmask.wgsl)
+  Op opBlur1dWide(int axis, const wgpu::Buffer& X, const wgpu::Buffer& Y, bool fuseScale = false, bool applyMask = false, const wgpu::Buffer& skip = nullptr) {
     const int mode = applyMask && axis == 2 && !fuseScale ? maskMode() : 0;
-    const uint32_t tile = 64;
-    uint32_t gx, gy, gz;
-    if (axis == 0) { gx = ceilDiv(lv.nex, 256); gy = lv.ney; gz = lv.nez >> 1; }
-    else if (axis == 1) { gx = ceilDiv(lv.nex, 32); gy = ceilDiv(lv.ney, tile); gz = lv.nez >> 1; }
-    else { gx = ceilDiv(lv.nex, 32); gy = lv.ney; gz = ceilDiv(lv.nez, tile); }
+    const auto gr = blurGroups(axis);
     Words words = dpWords();
     if (fuseScale) words[MV_WORD] = F(o.sdsTau);
     Binds binds{{1, X}, {2, Y}}, extra;
     if (fuseScale) binds.emplace_back(3, phi);
     bindMask(mode, binds, extra);
-    return op3D("blur", 0, {{"AXIS", std::to_string(axis)}, {"SCALE", b01(fuseScale)}, {"MASK", std::to_string(mode)}}, words, binds, gx, gy, gz, extra);
+    Flags flags{{"AXIS", std::to_string(axis)}, {"SCALE", b01(fuseScale)}, {"MASK", std::to_string(mode)}};
+    if (skip) { flags.emplace_back("TMASK", "1"); binds.emplace_back(9, skip); }
+    return op3D("blur", 0, flags, words, binds, gr[0], gr[1], gr[2], extra);
+  }
+  // the five smoothing passes after the first (which opGradBlurX has): y, z with the scaling, x, y, z with the mask
+  Ops blurOps(bool tiled) {
+    Ops d;
+    auto skip = [&](int i) { return tiled ? blurSkip[i] : wgpu::Buffer(nullptr); };
+    d.push_back(opBlur1dWide(BLUR_AXIS[0], dX, dY, false, false, skip(0)));
+    d.push_back(opBlur1dWide(BLUR_AXIS[1], dY, dX, true, false, skip(1)));
+    d.push_back(opBlur1dWide(BLUR_AXIS[2], dX, dY, false, false, skip(2)));
+    d.push_back(opBlur1dWide(BLUR_AXIS[3], dY, dX, false, false, skip(3)));
+    d.push_back(opBlur1dWide(BLUR_AXIS[4], dX, dY, false, true, skip(4)));
+    return d;
   }
   // objective change of the four trial steps along D, then the choice among them
   // parts: 1 the kernel, 2 the choice, 3 both
@@ -1837,20 +1883,26 @@ struct Solver::Impl {
       const uint32_t sb = SL_MM;
       Ops d;
       opGradBlurX(d, dX);
-      d.push_back(opBlur1dWide(1, dX, dY));
-      d.push_back(opBlur1dWide(2, dY, dX, true));
-      d.push_back(opBlur1dWide(0, dX, dY));
-      d.push_back(opBlur1dWide(1, dY, dX));
-      d.push_back(opBlur1dWide(2, dX, dY, false, true));
       if (!sp) {
+        for (const Op& op : blurOps(false)) d.push_back(op);
         opMmEvalSelect(d, dY, sb);
         d.push_back(opSelectRelaxInterp(dY, sb));
         d.push_back(vec("copy", phi, phiR, N));
         for (const Op& op : d) pr.design.push_back(wrapInd(op, IND_DESIGN));
       } else {
-        // The gradient and its smoothing run on the whole grid; the line search, the step and the copy of the new
-        // design either on the whole grid or on the tiles of the active set (outside it nothing moves).
+        // The gradient and the first smoothing pass run on the whole grid (with the objective's sums); the other
+        // smoothing passes, the line search, the step and the copy of the new design either on the whole grid or
+        // where the tiles of the active set need them (outside it nothing moves).
         for (const Op& op : d) pr.design.push_back(wrapInd(op, IND_DESIGN));
+        if (blurSkip[0]) {
+          const Ops whole = blurOps(false), tiled = blurOps(true);
+          for (size_t i = 0; i < whole.size(); i++) {
+            pr.design.push_back(wrapInd(whole[i], IND_STEP_DENSE));
+            pr.design.push_back(wrapInd(tiled[i], IND_STEP_SPARSE));
+          }
+        } else {
+          for (const Op& op : blurOps(false)) pr.design.push_back(wrapInd(op, IND_DESIGN));
+        }
         Ops ev, evS, fin;
         opMmEvalSelect(ev, dY, sb, false, 1);
         opMmEvalSelect(evS, dY, sb, true, 1);

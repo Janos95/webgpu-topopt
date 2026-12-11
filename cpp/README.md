@@ -159,6 +159,15 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   deck 88 -> 67 closed-gate updates of 448, footbridge 76 -> 27 of 468), so that more updates move the design, and
   corners gets more updates without a state step (232 -> 259). A sparse update costs 0.2 ms more; the sessions' GPU
   time changes by -3% to +1%. n = 3 is worse on the footbridge.
+- `sparseBlurMask` (on by default, also in the library): in a sparse update the design step runs on the tiles of the
+  active set, so the smoothed gradient is needed there only. The gradient and the first of the six smoothing passes
+  still run on the whole grid (they also give the objective's volume and perimeter sums); the other five leave out
+  every workgroup that has no active design tile within the distance over which the step depends on that pass (the
+  step reads the direction one cell beyond its tiles and every pass reaches 5 cells along its axis: 1 cell for the
+  last pass, up to (6, 6, 11) cells for the second; kernel `blurmask` marks the workgroups when the active set is
+  rebuilt, `blur` with `TMASK` reads the marks). The design step gets the same values: the traces of the four demo sessions at
+  512x256x256 are identical in every column but the time, and so are the final designs. Per sparse update this saves
+  0.6 ms on the cantilever (19% of the tiles active) and about 0.2 ms on the other scenes.
 - `guardedDispatch` (on by default, also in the library): the solver decides on the GPU which kernels of an update
   run (the design passes behind the energy gate, a second state step, the dense or the sparse variants) and how many
   tiles the sparse ones cover: control kernels write a table of dispatch sizes. Dispatching from that table with
@@ -338,7 +347,8 @@ cpp/build/native/apps/glfw/topopt_window --scene footbridge --n 64 --selftest   
 load-pad drag, a spline drag and a clearance-box drag on the footbridge, regions next to a patch load, f16 and f32
 work vectors; the same kinds of session with sparse updates and with a coarse-to-fine start; and three `_move`
 sessions with the demos' options: the opening at a quarter and half the resolution, a move of the load, the load pad
-and the footbridge's regions on the coarse grid, and the hand-back to the full grid) and the recorder's 950
+and the footbridge's regions on the coarse grid, and the hand-back to the full grid; `128x64x64_base_sparse_noblurmask`
+is `128x64x64_base_sparse` without `sparseBlurMask` and has the same fingerprints) and the recorder's 950
 composited frames at 320x180, and compares hashes of the design, the scalar slots, the displacement and the frames
 with `tests/golden/`. The sessions without `sparse` and `coarseStart` are the ones that were bit-identical to the
 JavaScript solver; they pin the plain update, which the two options leave untouched. The fingerprints are exact, so they only hold on the

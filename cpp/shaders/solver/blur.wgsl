@@ -1,4 +1,5 @@
-// Solver kernel family 'blur'. Flags: AXIS (0 | 1 | 2), SCALE, MASK (0 | 1 | 2).
+// Solver kernel family 'blur'. Flags: AXIS (0 | 1 | 2), SCALE, MASK (0 | 1 | 2), TMASK.
+// TMASK: workgroups without an active design tile within reach do nothing (SKIP, see blurmask.wgsl).
 // The $-braced names are numeric parameters; cpp/src/solver.cpp sets both.
 struct U { nex: u32, ney: u32, nez: u32, n: u32,
            emin: f32, e0: f32, nun: f32, gamn: f32,
@@ -30,6 +31,9 @@ fn inPad(ex: u32, ey: u32, ez: u32) -> bool {
 #endif
 #if SCALE
 @group(0) @binding(3) var<storage, read> PHI: array<f32>;
+#endif
+#if TMASK
+@group(0) @binding(9) var<storage, read> SKIP: array<u32>;
 #endif
 #include "solver/inc/f16.wgsl"
 const KW_0: f32 = 0.251757875;
@@ -74,6 +78,15 @@ fn applyScale(vScaled: f32, ex: u32, ey: u32, ez: u32, sxy: u32) -> f32 {
 #endif
 
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+#if TMASK && AXIS == 0
+  if (SKIP[(wid.z * P.ney + wid.y) * ((P.nex + 255u) / 256u) + wid.x] != 0u) { return; }
+#endif
+#if TMASK && AXIS == 1
+  if (SKIP[(wid.z * ((P.ney + 63u) / 64u) + wid.y) * ((P.nex + 31u) / 32u) + wid.x] != 0u) { return; }
+#endif
+#if TMASK && AXIS == 2
+  if (SKIP[(wid.z * P.ney + wid.y) * ((P.nex + 31u) / 32u) + wid.x] != 0u) { return; }
+#endif
 #if AXIS == 0
   let lx = lid.x;
   let bx = wid.x * 256u;

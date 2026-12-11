@@ -13,6 +13,12 @@ blur AXIS=2 MASK=0 SCALE=0
 blur AXIS=2 MASK=0 SCALE=1
 blur AXIS=2 MASK=1 SCALE=0
 blur AXIS=2 MASK=2 SCALE=0
+blur AXIS=0 MASK=0 SCALE=0 TMASK=1
+blur AXIS=1 MASK=0 SCALE=0 TMASK=1
+blur AXIS=2 MASK=0 SCALE=0 TMASK=1
+blur AXIS=2 MASK=0 SCALE=1 TMASK=1
+blur AXIS=2 MASK=1 SCALE=0 TMASK=1
+blur AXIS=2 MASK=2 SCALE=0 TMASK=1
 cfactor
 cgedot F16_P=0 F16_Z=0
 cgedot F16_P=1 F16_Z=1
@@ -123,3 +129,4 @@ downv
 upphi MODE=sharp
 upphi MODE=sharpv
 vscale
+blurmask

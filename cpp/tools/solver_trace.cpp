@@ -141,7 +141,7 @@ int main(int argc, char** argv) {
       params.sparse = true; params.coarseStart = 100; params.coarseStart2 = 0; params.coarseOnMove = 0;
       params.takeoverSharpen = 0; params.takeoverScale = false; params.coarseVoidStrip = 0; params.deferShow = false;
       params.sparsePeriod = lib.sparsePeriod; params.sparseRebuild = lib.sparseRebuild; params.sparseCalm = lib.sparseCalm;
-      params.stateEvery = 1; params.sparseStay = 0; params.sparseRings = lib.sparseRings; params.sparseRebuildRatio = 0; params.coarseAdaptTol = 0; params.sparseCoarseMasks = 0;
+      params.stateEvery = 1; params.sparseStay = 0; params.sparseRings = lib.sparseRings; params.sparseRebuildRatio = 0; params.coarseAdaptTol = 0; params.sparseCoarseMasks = 0; params.sparseBlurMask = false;
     }
     int deckThick = 0;
     double hrFrac = 0, hrHeight = 0;
@@ -162,6 +162,7 @@ int main(int argc, char** argv) {
       else if (name == "coarseAdaptMinStart") params.coarseAdaptMinStart = int(v);
       else if (name == "coarseAdaptMinMove") params.coarseAdaptMinMove = int(v);
       else if (name == "sparseCoarseMasks") params.sparseCoarseMasks = int(v);
+      else if (name == "sparseBlurMask") params.sparseBlurMask = v != 0;
       else if (name == "sparseRebuildRatio") params.sparseRebuildRatio = v;
       else if (name == "coarseStart2") params.coarseStart2 = int(v);
       else if (name == "coarseOnMove") params.coarseOnMove = int(v);

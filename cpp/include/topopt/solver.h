@@ -92,6 +92,10 @@ struct SolverParams {
   // their nodes outside the active set as well in sparse updates (a node of level l is active when the fine node it
   // lies on is). Dense updates are as before.
   int sparseCoarseMasks = 0;
+  // In sparse updates the design step runs on the tiles of the active set, so the smoothing of the gradient is needed
+  // there only: its passes after the first leave out the workgroups that have no active tile within their reach (1
+  // to 11 cells, by pass). The same values reach the design step; no result changes.
+  bool sparseBlurMask = true;
   // Coarse-to-fine start: the first coarseStart updates after init() run on a grid of half the resolution (an eighth
   // of the cells, so they cost about a sixth); phi() shows that design, every coarse cell as eight cells. Then the
   // design and the displacement are interpolated to this grid and the updates continue here. 0: off. Needs grid
