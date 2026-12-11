@@ -111,6 +111,10 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   beside the ribbon: at 256x128x128 the footbridge grows an arch beside its deck when the clearance box is pushed
   under it, which the 512 grid, with a strip of three of its own cells, does not.) `voidMovesOnFullGrid` keeps
   moves that change void regions only on the full grid instead.
+- `coarseShowLinear`: what `phi()` holds while a coarse grid runs. By default every coarse cell appears as its eight
+  cells, which is the coarse iterate exactly but looks ribbed on the full display grid. With `coarseShowLinear` the
+  coarse design is interpolated trilinearly between the coarse cell centres instead (nothing is sharpened). Off in
+  the demos; the page takes `?coarseview=linear`.
 - `deferShow`: while a coarse grid runs, `phi()` shows its design; by default a pass after every coarse update
   writes it there. With `deferShow` that pass is left to `Solver::encodeShow(encoder)`, which the frontends call once
   per frame before they draw.

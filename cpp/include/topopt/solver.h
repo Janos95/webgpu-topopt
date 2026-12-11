@@ -106,6 +106,10 @@ struct SolverParams {
   // as eight cells). deferShow leaves that pass to encodeShow(), which a host calls once before it draws: several
   // coarse updates per frame then cost one such pass.
   bool deferShow = false;
+  // What phi() holds while a coarse grid runs: every coarse cell as its eight cells (false), or the coarse design
+  // interpolated trilinearly between the coarse cell centres (true: the same field without the steps of the cells;
+  // nothing is sharpened or otherwise changed).
+  bool coarseShowLinear = false;
   // Kernels that the solver itself switches on and off on the GPU (design passes behind the energy gate, the second
   // state step, the dense and the sparse variants) or whose size it sets there (lists of active tiles) are dispatched
   // directly at their full size, and the workgroups beyond the size that the control kernels set return at once.

@@ -1576,8 +1576,10 @@ struct Solver::Impl {
     coarseIter = 0;
     coarseTarget = uint64_t(o.coarseOnMove);
   }
-  Op opUpPhi(bool linear) {
-    const char* mode = !linear ? "const" : (o.takeoverSharpen == 1 ? "sharp" : (o.takeoverSharpen == 2 ? "sharpv" : "linear"));
+  // the coarse grid's design on this grid: for the takeover (interpolated, with the takeover's sharpening), or for
+  // phi() while the coarse grid runs (every coarse cell as eight cells, or interpolated with coarseShowLinear)
+  Op opUpPhi(bool takeover) {
+    const char* mode = takeover ? (o.takeoverSharpen == 1 ? "sharp" : (o.takeoverSharpen == 2 ? "sharpv" : "linear")) : (o.coarseShowLinear ? "linear" : "const");
     return opThreads("upphi", 0, {{"MODE", mode}}, {U(g.nx), U(g.ny), U(g.nz), U(double(N))}, {{1, coarse->phi()}, {2, phi}}, N);
   }
   // the last pass of the coarse phase: this grid takes over
