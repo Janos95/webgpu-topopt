@@ -134,7 +134,8 @@ cpp/build/ref/apps/topopt_solver_trace --scene footbridge --n 256 --runs 3 --set
 ## Measurements
 
 All on the local RTX 4070 Ti SUPER (NVIDIA 595.71), Dawn v20260911 (`cpp/build/ref`), 512x256x256, minima over three
-rounds, entry = 4941492 (the hand-in commit differs from it in this file only). Baseline = 2beff76 binary with
+rounds, entry = 4941492 (the hand-in commit differs from it in this file, a comment in one kernel and the trace tool's
+usage text). Baseline = 2beff76 binary with
 `--sparse 1 --coarse-start 100`. Tables from `scratch/fable/contest/report.py fin3/base fin3/entry` (the tsv files
 and logs are in `scratch/fable/contest/fin3/`; `fin/` and `fin2/` hold two earlier rounds of earlier commits).
 
