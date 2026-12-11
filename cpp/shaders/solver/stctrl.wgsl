@@ -24,9 +24,9 @@ fn main(@builtin(local_invocation_index) lid: u32) {
     let e = TBL[i];
     if ((e.w & 255u) == 2u) {
 #if SPARSE
-      IND[i] = select(vec4u(0u), vec4u(e.xyz, 0u), run && !sparse);
+      IND[i * 16u] = select(vec4u(0u), vec4u(e.xyz, 0u), run && !sparse);
 #else
-      IND[i] = select(vec4u(0u), vec4u(e.xyz, 0u), run);
+      IND[i * 16u] = select(vec4u(0u), vec4u(e.xyz, 0u), run);
 #endif
     }
   }

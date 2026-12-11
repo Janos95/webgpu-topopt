@@ -119,6 +119,17 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   error is below `stateSkipTol` (0.05) times the gate's tolerance leaves the state step out and takes the design
   step alone, with the element energies of the unchanged displacement in the new stiffness; at most N - 1 updates in
   a row do so, then a state step measures the error again. The objective's course stays the same to four digits.
+- `guardedDispatch` (on by default, also in the library): the solver decides on the GPU which kernels of an update
+  run (the design passes behind the energy gate, a second state step, the dense or the sparse variants) and how many
+  tiles the sparse ones cover: control kernels write a table of dispatch sizes. Dispatching from that table with
+  `dispatchWorkgroupsIndirect` costs a WebGPU implementation a validation pass per dispatch; with Dawn (Chrome, and
+  the native tools here) that is a buffer, a bind group and about 0.4 ms of CPU time each, and an update of the
+  sparse solver has about 190 of them. At 512x256x256 the page spent 50 to 60 ms of wall time per update on 5 to
+  16 ms of GPU work, and a GPU that waits lowers its clocks. With `guardedDispatch` such a kernel is dispatched
+  directly at its full size with the table entry bound as a uniform block, and workgroups beyond that entry return
+  at once (the guard is added to the kernel's text mechanically; `num_workgroups` becomes the entry). The same
+  workgroups do the same work, so all fingerprints are unchanged; the empty workgroups cost about 0.5 ms of GPU
+  time per update at 512x256x256. `guardedDispatch = false` gives the indirect dispatches back.
 - The demos run the opening as 200 updates at half the resolution, `coarseOnMove = 100`, both takeover options,
   `coarseVoidStrip = 4`, `stateEvery = 3`, and
   looser sparse settings than the library's defaults (`sparsePeriod = 16`, `sparseRebuild = 4`, `sparseCalm = 1`):

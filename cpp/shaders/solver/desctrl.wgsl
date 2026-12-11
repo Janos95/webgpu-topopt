@@ -52,7 +52,7 @@ fn main(@builtin(local_invocation_index) lid: u32) {
 #if !SPARSE
     if ((e.w & 255u) < 2u) {
       let en = ((mask >> e.w) & 1u) != 0u;
-      IND[i] = select(vec4u(0u), vec4u(e.xyz, 0u), en);
+      IND[i * 16u] = select(vec4u(0u), vec4u(e.xyz, 0u), en);
     }
 #else
     let grp = e.w & 255u;
@@ -61,7 +61,7 @@ fn main(@builtin(local_invocation_index) lid: u32) {
       let slot = e.w >> 8u;
       var sz = e.xyz;
       if (slot != 0u) { sz = vec3u(COUNTS[slot - 1u], 1u, 1u); }
-      IND[i] = select(vec4u(0u), vec4u(sz, 0u), en);
+      IND[i * 16u] = select(vec4u(0u), vec4u(sz, 0u), en);
     }
 #endif
   }

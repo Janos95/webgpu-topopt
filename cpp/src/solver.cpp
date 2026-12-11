@@ -6,7 +6,8 @@
 // energy gate is closed. Work vectors are Z-paired f16 with power-of-2 scales that live in the scalar slots.
 // Design step: gradient + wide separable smoothing (the SDS direction), a factored line search over four trial steps,
 // a Jacobi relaxation of the phase-field terms, and the interpolation of the new element stiffness, fused with its
-// first pooling. The design passes are dispatched indirectly, so the GPU itself skips them while the gate is closed.
+// first pooling. The design passes are switched by a table of dispatch sizes that control kernels write, so the GPU
+// itself skips them while the gate is closed (see guardedOp).
 //
 // This is a port of the JavaScript solver that the project started with (src/topopt3d_fast.js, last present in commit
 // 7a7f529): buffers, uniform words, bind slots and dispatch sizes follow it one to one, and the two gave bit-identical
@@ -50,6 +51,7 @@ constexpr uint32_t SL_SP_MODE = 200, SL_SP_END = 215;  // slots of shaders/solve
 constexpr uint32_t SL_TAKEOVER = 680;  // 4 slots: f.v, f.v - v.K v, |r|^2 of the interpolated displacement at a takeover
 constexpr size_t MV_WORD = 9, NPARTS_WORD = 19;  // words of the design uniform block that some kernels reuse
 constexpr uint32_t MAX_PARTS = 1024, MAX_IND_SLOTS = 256;
+constexpr uint64_t IND_STRIDE = 256;  // bytes between the entries of the dispatch table (each is also bound as a uniform block)
 constexpr int CHEB_DEG0 = 1, CHEB_DEGC = 2;  // smoothing sweeps on level 0 / on the coarse levels
 const double SIGMA = 1.4142135623730951 / 6;  // Modica-Mortola surface tension of the double well
 
@@ -69,6 +71,9 @@ struct Op {
   uint32_t wx = 1, wy = 1, wz = 1;
   wgpu::Buffer indirect;  // set: dispatch indirectly from this buffer at indirectOffset
   uint64_t indirectOffset = 0;
+  bool guarded = false;   // dispatched at full size; workgroups beyond the size in the dispatch table return at once
+  wgpu::Buffer ub;        // its uniform block and resources (what a guarded variant of it binds again)
+  Binds binds;
   std::string name;    // kernel variant and level (for profiling)
   uint64_t bytes = 0;  // total size of the buffers it binds
 };
@@ -274,6 +279,9 @@ struct Solver::Impl {
   std::vector<Solver::ShaderText> sources;
   std::set<std::string> verified;  // kernel variants of shaders/solver/variants.txt
   std::unordered_map<std::string, Op> ops;
+  std::unordered_map<uintptr_t, std::pair<std::string, std::string>> pipeCode;  // family and expanded source of a pipeline
+  std::unordered_map<uintptr_t, wgpu::ComputePipeline> guardPipes;             // by the unguarded pipeline
+  std::unordered_map<std::string, Op> guardOps;
   struct Program { Ops state, stats, design, hier; };
   std::map<int, Program> progs;  // update program by parity of the displacement ping-pong
   std::string indTableKey;
@@ -359,7 +367,73 @@ struct Solver::Impl {
     wgpu::ComputePipeline p = gpu::computePipeline(device, code, family.c_str());
     sources.push_back({variant, code});
     pipes.emplace(code, p);
+    pipeCode.emplace(reinterpret_cast<uintptr_t>(p.Get()), std::pair<std::string, std::string>{family, code});
     return p;
+  }
+
+  // ---- guarded dispatch (SolverParams::guardedDispatch)
+  // A kernel that the control kernels switch on and off, or whose size they set, is dispatched directly at its full
+  // size, and every workgroup outside the size in the dispatch table returns at once: the same workgroups do the same
+  // work as with dispatchWorkgroupsIndirect from that table. (An indirect dispatch costs a browser a validation pass
+  // with a buffer and a bind group of its own, about 0.4 ms of CPU time on this stack; with 190 of them per update the
+  // GPU waited for the CPU most of the time.) The guard is added to the verified kernel text mechanically: the table
+  // entry as a uniform block at binding 15, the test as the first statement of main, and num_workgroups replaced by
+  // the entry (what that builtin gives under an indirect dispatch).
+  static std::string guardSource(const std::string& code) {
+    const size_t m = code.find("fn main(");
+    const size_t brace = m == std::string::npos ? m : code.find('{', m);
+    const size_t at = code.rfind("@compute", m);
+    if (m == std::string::npos || brace == std::string::npos || at == std::string::npos) throw std::logic_error("topopt::Solver: kernel without a main to guard");
+    std::string params = code.substr(m + 8, brace - (m + 8));  // "a: T, b: T) "
+    auto nameAfter = [&](const std::string& attr) {
+      const size_t a = params.find(attr);
+      if (a == std::string::npos) return std::string();
+      size_t b = a + attr.size();
+      while (b < params.size() && params[b] == ' ') b++;
+      size_t e = b;
+      while (e < params.size() && (std::isalnum(static_cast<unsigned char>(params[e])) || params[e] == '_')) e++;
+      return params.substr(b, e - b);
+    };
+    std::string wid = nameAfter("@builtin(workgroup_id)");
+    const std::string nw = nameAfter("@builtin(num_workgroups)");
+    std::string body = "\n  if (any(";
+    if (!nw.empty()) {
+      const size_t a = params.find("@builtin(num_workgroups)") + 24;
+      const size_t b = params.find(nw, a);
+      params.replace(b, nw.size(), "guard_nw_");
+    }
+    if (wid.empty()) {
+      wid = "guard_wid_";
+      const bool none = params.find(':') == std::string::npos;
+      params = std::string("@builtin(workgroup_id) guard_wid_: vec3u") + (none ? "" : ", ") + params;
+    }
+    body += wid + " >= GUARD_.n)) { return; }";
+    if (!nw.empty()) body += "\n  let " + nw + " = GUARD_.n;";
+    return code.substr(0, at) + "struct GuardU_ { n: vec3u, pad: u32 };\n@group(0) @binding(15) var<uniform> GUARD_: GuardU_;\n" + code.substr(at, m + 8 - at) + params +
+           "{" + body + code.substr(brace + 1);
+  }
+  // `op` as a guarded op on entry `slot` of the dispatch table
+  Op guardedOp(const Op& op, uint32_t slot) {
+    const std::string key = std::to_string(reinterpret_cast<uintptr_t>(op.bindGroup.Get())) + '|' + std::to_string(slot) + '|' + std::to_string(op.wx) + ',' +
+                            std::to_string(op.wy) + ',' + std::to_string(op.wz);
+    auto it = guardOps.find(key);
+    if (it != guardOps.end()) return it->second;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(op.pipeline.Get());
+    auto gp = guardPipes.find(base);
+    if (gp == guardPipes.end()) {
+      const auto& [family, code] = pipeCode.at(base);
+      gp = guardPipes.emplace(base, gpu::computePipeline(device, guardSource(code), family.c_str())).first;
+    }
+    Op g = op;
+    g.pipeline = gp->second;
+    std::vector<std::pair<uint32_t, gpu::Res>> entries;
+    entries.emplace_back(0, gpu::Res(op.ub));
+    for (const auto& e : op.binds) entries.push_back(e);
+    entries.emplace_back(15, gpu::Res(indBuf, uint64_t(slot) * IND_STRIDE, 16));
+    g.bindGroup = gpu::bindGroupAt(device, g.pipeline, std::move(entries));
+    g.guarded = true;
+    guardOps.emplace(key, g);
+    return g;
   }
 
   static uintptr_t idOf(const gpu::Res& r) {
@@ -397,6 +471,8 @@ struct Solver::Impl {
     for (const auto& e : extra) entries.push_back(e);
     Op o2;
     o2.pipeline = pipeline;
+    o2.ub = ub;
+    o2.binds.assign(entries.begin() + 1, entries.end());
     o2.bindGroup = gpu::bindGroupAt(device, pipeline, std::move(entries));
     o2.wx = gx; o2.wy = gy; o2.wz = gz;
     ops.emplace(std::move(key), o2);
@@ -534,7 +610,7 @@ struct Solver::Impl {
     const uint64_t wgGradX = uint64_t(ceilDiv(lv0.nex, 256)) * lv0.ney * ceilDiv(lv0.nez, bzd);
     partBigEntries = std::max<uint64_t>({1024, wgNode, wgElem, wgGradX});
     PART_BIG = buf(partBigEntries * 16);
-    indBuf = buf(MAX_IND_SLOTS * 16, wgpu::BufferUsage::Indirect);
+    indBuf = buf(MAX_IND_SLOTS * IND_STRIDE, wgpu::BufferUsage::Indirect | wgpu::BufferUsage::Uniform);
     S = buf(SL_NSLOTS * Fb);
     writeFloats(S, SL_SCALE, {1});
     writeFloats(S, SL_DOBJ_DIRTY, {1, 0});
@@ -1354,6 +1430,9 @@ struct Solver::Impl {
         queue.WriteBuffer(S, SL_SP_MODE * 4, zeros.data(), zeros.size() * 4);
         activityDirty = true;
       }
+      // the update programs now, so that their pipelines (the guarded variants are used by nothing before) are not
+      // compiled inside the first update
+      program(0); program(1);
     }
   }
 
@@ -1547,7 +1626,8 @@ struct Solver::Impl {
     auto it = progs.find(parity);
     if (it != progs.end()) return it->second;
     const wgpu::Buffer &vIn = vBufs[parity], &vOut = vBufs[1 - parity], &pIn = pBufs[parity], &pOut = pBufs[1 - parity];
-    // ops that the control kernels can switch off: their dispatch sizes go through the indirect buffer
+    // ops that the control kernels can switch off: their dispatch sizes go through the dispatch table (guarded
+    // direct dispatches, or indirect ones with guardedDispatch off)
     std::vector<std::array<uint32_t, 4>> indEntries;
     std::map<std::array<uint32_t, 4>, uint32_t> indMap;
     auto wrapInd = [&](Op op, uint32_t group) {
@@ -1561,8 +1641,9 @@ struct Solver::Impl {
         indMap.emplace(key, slot);
         indEntries.push_back(e);
       } else slot = f2->second;
+      if (o.guardedDispatch) return guardedOp(op, slot);
       op.indirect = indBuf;
-      op.indirectOffset = uint64_t(slot) * 16;
+      op.indirectOffset = uint64_t(slot) * IND_STRIDE;
       return op;
     };
     // the same for kernels that run on a list of tiles: (number of listed tiles, 1, 1) workgroups
@@ -1577,8 +1658,12 @@ struct Solver::Impl {
         indMap.emplace(key, slot);
         indEntries.push_back(e);
       } else slot = f2->second;
+      if (o.guardedDispatch && tl.count() <= 65535) {
+        op.wx = tl.count(); op.wy = 1; op.wz = 1;  // every tile; the workgroups beyond the list's length return
+        return guardedOp(op, slot);
+      }
       op.indirect = indBuf;
-      op.indirectOffset = uint64_t(slot) * 16;
+      op.indirectOffset = uint64_t(slot) * IND_STRIDE;
       return op;
     };
     Program pr;
@@ -1821,7 +1906,7 @@ struct Solver::Impl {
         if (op.indirect) pass.DispatchWorkgroupsIndirect(op.indirect, op.indirectOffset);
         else pass.DispatchWorkgroups(op.wx, op.wy, op.wz);
         pass.End();
-        spans.push_back({phaseName, op.name, op.bytes, bool(op.indirect)});
+        spans.push_back({phaseName, op.name, op.bytes, bool(op.indirect) || op.guarded});
       }
     };
     if (padMovePending || regionsPending || (o.sparse && activityDirty)) run("ctrl", controlOps());

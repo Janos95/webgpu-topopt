@@ -79,6 +79,7 @@ int main(int argc, char** argv) {
         else if (k == "takeoverSharpen") params.takeoverSharpen = int(v);
         else if (k == "takeoverScale") params.takeoverScale = v != 0;
         else if (k == "coarseVoidStrip") params.coarseVoidStrip = v;
+        else if (k == "guardedDispatch") params.guardedDispatch = v != 0;
         else if (k == "stateEvery") params.stateEvery = int(v);
         else if (k == "stateSkipTol") params.stateSkipTol = v;
         else if (k == "voidMovesOnFullGrid") params.voidMovesOnFullGrid = v != 0;

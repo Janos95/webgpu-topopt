@@ -80,7 +80,7 @@ fn main(@builtin(local_invocation_index) lid: u32) {
       let slot = e.w >> 8u;
       var sz = e.xyz;
       if (slot != 0u) { sz = vec3u(COUNTS[slot - 1u], 1u, 1u); }
-      IND[i] = select(vec4u(0u), vec4u(sz, 0u), en);
+      IND[i * 16u] = select(vec4u(0u), vec4u(sz, 0u), en);
     }
   }
 }

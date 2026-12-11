@@ -100,6 +100,12 @@ struct SolverParams {
   // as eight cells). deferShow leaves that pass to encodeShow(), which a host calls once before it draws: several
   // coarse updates per frame then cost one such pass.
   bool deferShow = false;
+  // Kernels that the solver itself switches on and off on the GPU (design passes behind the energy gate, the second
+  // state step, the dense and the sparse variants) or whose size it sets there (lists of active tiles) are dispatched
+  // directly at their full size, and the workgroups beyond the size that the control kernels set return at once.
+  // Same work in the same workgroups as with indirect dispatches (false), which cost a WebGPU implementation a
+  // validation pass each: with Dawn about 0.4 ms of CPU time per dispatch, and there are up to 190 per update.
+  bool guardedDispatch = true;
   // How the full grid's start design is made from the coarse one at a takeover: 0 trilinear interpolation, 1 the
   // same with every interface narrowed to this grid's width at its place, 2 narrowed so that the integral of phi^2
   // across it (the material and stiffness of the member) is kept. See shaders/solver/upphi.wgsl.
@@ -221,8 +227,8 @@ class Solver {
   uint64_t bufferBytes() const;
   // One update like encodeStep, but with every kernel in a compute pass of its own, so that each can be timed:
   // ts(i) supplies the timestamp writes of kernel i of the returned list. boundBytes is the total size of the buffers
-  // the kernel binds (an upper bound of what it reads and writes); gated kernels are dispatched indirectly and do
-  // nothing in updates where their group is switched off.
+  // the kernel binds (an upper bound of what it reads and writes); gated kernels are dispatched through the table of sizes that the
+  // control kernels write and do nothing in updates where their group is switched off.
   struct KernelSpan { std::string phase, kernel; uint64_t boundBytes = 0; bool gated = false; };
   std::vector<KernelSpan> encodeStepPerKernel(const wgpu::CommandEncoder& encoder,
                                               const std::function<const wgpu::PassTimestampWrites*(size_t)>& ts = nullptr);

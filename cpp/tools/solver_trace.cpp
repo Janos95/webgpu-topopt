@@ -7,8 +7,9 @@
 // clearance box; 950 updates); the other scenes run 700 updates and move the load between updates 350 and 362
 // (deck: down to half height; base, corners: to y = 0.3). --k K: K updates per recorded step (one encoder);
 // --updates then counts steps, and the scripts advance K updates per step.
-// Steps are read back --window W (default 4) at a time and one window late: while the tool waits for a window's
-// results the next one is already queued, so that the GPU always has work.
+// Up to 2 * W steps (--window W, default 4) are in flight: the tool blocks only on the oldest of them, with the
+// others queued behind it, so that the GPU always has work (an idling GPU lowers its clocks). The summary also
+// gives the wall time of the session: it is close to the GPU time when the GPU was busy throughout.
 // Per update: GPU ms (timestamp queries around the update; minimum over --runs repetitions of the whole session, which
 // is deterministic), whether the energy gate was closed (a second state step ran) and whether the design moved, the
 // objective J = C + vol + per, and the material fraction. The summary lists J and material at fixed update counts and
@@ -18,9 +19,12 @@
 #include "topopt/topopt.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -138,6 +142,7 @@ int main(int argc, char** argv) {
       else if (name == "stateSkipTol") params.stateSkipTol = v;
       else if (name == "voidMovesOnFullGrid") params.voidMovesOnFullGrid = v != 0;
       else if (name == "coarseVoidStrip") params.coarseVoidStrip = v;
+      else if (name == "guardedDispatch") params.guardedDispatch = v != 0;
       else if (name == "coarseStart2") params.coarseStart2 = int(v);
       else if (name == "coarseOnMove") params.coarseOnMove = int(v);
       else if (name == "takeoverSharpen") params.takeoverSharpen = int(v);
@@ -151,19 +156,25 @@ int main(int argc, char** argv) {
       else if (name == "headroom") hrHeight = v;
       else { std::fprintf(stderr, "unknown parameter %s\n", name.c_str()); return 2; }
     }
-    std::vector<std::unique_ptr<app::GpuTimer>> timers;
-    std::vector<wgpu::Buffer> stage;
-    // two windows of timers and slot copies: the steps of one window are read while those of the next are queued
-    const size_t W = size_t(std::max(1, a.window));
-    for (size_t i = 0; i < 2 * W; i++) {
-      timers.push_back(std::make_unique<app::GpuTimer>(gpu, 1));
+    // The steps in flight: each has its own timer and its own mappable buffer, which receives the step's timestamps
+    // and scalar slots in the step's own command buffer and is mapped right after the submit. The tool blocks only
+    // when 2 * window steps are in flight, and then on the oldest one, with the others queued behind it, so the GPU
+    // never runs out of work. (A blocking readback submits a copy and waits for it, which drains the queue. With such
+    // readbacks per step the GPU idled most of the time, fell into a lower power state with half the memory clock,
+    // and cheap updates took 1.6 times as long as they do on a busy GPU.)
+    struct Flight { std::unique_ptr<app::GpuTimer> timer; wgpu::Buffer buf; wgpu::Future mapped; bool ok = false; };
+    const uint64_t kSlotBytes = 4096 * 4, kFlightBytes = 16 + kSlotBytes;
+    std::vector<Flight> ring(2 * size_t(std::max(1, a.window)));
+    for (Flight& fl : ring) {
+      fl.timer = std::make_unique<app::GpuTimer>(gpu, 1);
       wgpu::BufferDescriptor bd;
-      bd.size = 4096 * 4;
-      bd.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::CopySrc;
-      stage.push_back(gpu.device.CreateBuffer(&bd));
+      bd.size = kFlightBytes;
+      bd.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead;
+      fl.buf = gpu.device.CreateBuffer(&bd);
     }
-    if (!timers[0]->available()) throw std::runtime_error("this device has no timestamp queries");
+    if (!ring[0].timer->available()) throw std::runtime_error("this device has no timestamp queries");
     std::vector<Row> rows(size_t(a.updates));
+    double wallS = 1e30;  // wall time of the session (minimum over the runs): close to the GPU time when the GPU was busy throughout
     std::unique_ptr<topopt::Solver> solver;
     app::FootbridgeState fb;
     for (int run = 0; run < a.runs; run++) {
@@ -184,7 +195,8 @@ int main(int argc, char** argv) {
       solver->init();
       app::runUntilReady(gpu, *solver);
       struct Pending { int u; size_t slot; bool coarse; double Cref, cells; };  // a submitted step and the grid that ran it
-      std::vector<Pending> pending;
+      std::deque<Pending> pending;
+      const auto wall0 = std::chrono::steady_clock::now();
       for (int u = 0; u < a.updates; u++) {
         const int tu = u * a.k;  // the scripts are indexed by the update number
         if (a.freezeAt >= 0 && tu == a.freezeAt) {
@@ -204,32 +216,42 @@ int main(int argc, char** argv) {
           ld.cy = mixd(sc->load.cy, a.dragCy, a.dragTo > a.dragFrom ? clamp01(double(tu - a.dragFrom) / (a.dragTo - a.dragFrom)) : 1.0);
           solver->setLoad(ld);
         }
-        // Each step has its own timer and its own copy of the scalar slots. Results are read one window late: while
-        // the tool waits for a window's readbacks, the next window is already queued, so the GPU never idles (idle
-        // gaps lower its clocks, which makes cheap updates look slower than they are).
-        const size_t w = size_t(u) % (2 * W);
+        const size_t w = size_t(u) % ring.size();
+        Flight& fl = ring[w];
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
-        timers[w]->begin(enc);
+        fl.timer->begin(enc);
         for (int j = 0; j < a.k; j++) solver->encodeStep(enc);
-        timers[w]->end(enc);
-        timers[w]->resolve(enc);
-        // the scalar slots of the grid that ran the step (a coarser one during the opening and after a move of the
-        // controls); read back with the window like any other step, so that the GPU stays busy
+        fl.timer->end(enc);
+        fl.timer->resolve(enc);
+        // the timestamps, and the scalar slots of the grid that ran the step (a coarser one during the opening and
+        // after a move of the controls)
         const topopt::Solver& act = solver->activeSolver();
-        enc.CopyBufferToBuffer(act.scalarSlots(), 0, stage[w], 0, 4096 * 4);
+        enc.CopyBufferToBuffer(fl.timer->resolveBuffer(), 0, fl.buf, 0, 16);
+        enc.CopyBufferToBuffer(act.scalarSlots(), 0, fl.buf, 16, kSlotBytes);
         wgpu::CommandBuffer cb = enc.Finish();
         gpu.device.GetQueue().Submit(1, &cb);
+        fl.ok = false;
+        bool* ok = &fl.ok;
+        fl.mapped = fl.buf.MapAsync(wgpu::MapMode::Read, 0, kFlightBytes, wgpu::CallbackMode::WaitAnyOnly,
+                                    [ok](wgpu::MapAsyncStatus st, wgpu::StringView) { *ok = st == wgpu::MapAsyncStatus::Success; });
         pending.push_back({u, w, solver->onCoarseGrid(), act.referenceCompliance(), double(act.grid().cells())});
         const bool last = u + 1 == a.updates;
-        if (pending.size() < 2 * W && !last) continue;
-        const size_t nRead = last ? pending.size() : W;
-        for (size_t i = 0; i < nRead; i++) {
-          const Pending& pe = pending[i];
+        while (!pending.empty() && (last || pending.size() >= ring.size())) {
+          const Pending pe = pending.front();
+          pending.pop_front();
+          Flight& done = ring[pe.slot];
+          gpu.instance.WaitAny(done.mapped, UINT64_MAX);
+          if (!done.ok) throw std::runtime_error("readback of a step failed");
+          const uint8_t* bytes = static_cast<const uint8_t*>(done.buf.GetConstMappedRange(0, kFlightBytes));
+          int64_t t[2];
+          std::memcpy(t, bytes, 16);
+          std::vector<float> S(4096);
+          std::memcpy(S.data(), bytes + 16, kSlotBytes);
+          done.buf.Unmap();
           Row& r = rows[size_t(pe.u)];
-          r.ms = std::min(r.ms, timers[pe.slot]->readMs()[0]);
+          r.ms = std::min(r.ms, double(t[1] - t[0]) / 1e6);
           const double Cref = pe.Cref;
           r.coarse = pe.coarse;
-          const std::vector<float> S = gpu.readAs<float>(stage[pe.slot], 0, 4096);
           const double fv = S[128], rv = S[129];
           r.closed = S[161] > 0.5;
           r.gate = fv != 0 ? double(S[0]) / (params.gateEnergy * fv) : 0;
@@ -240,12 +262,12 @@ int main(int argc, char** argv) {
           r.sparse = S[200] > 0.5;
           r.active = S[203] > 0 ? double(S[202]) / double(S[203]) : 1;
           r.voidErr = params.gateEnergy * fv > 0 ? double(S[204]) / (params.gateEnergy * fv) : 0;
-          r.step = S[262]; r.scale = S[126];
-          r.skip = S[212] > 0.5;  // the update had no state step  // the design step taken (trial length times scale) and the scale after it
+          r.step = S[262]; r.scale = S[126];  // the design step taken (trial length times scale) and the scale after it
+          r.skip = S[212] > 0.5;              // the update had no state step
         }
-        pending.erase(pending.begin(), pending.begin() + long(nRead));
       }
       gpu.waitIdle();
+      wallS = std::min(wallS, std::chrono::duration<double>(std::chrono::steady_clock::now() - wall0).count());
     }
     if (!a.out.empty()) {
       std::ofstream f(a.out);
@@ -266,6 +288,7 @@ int main(int argc, char** argv) {
     std::sort(ms.begin(), ms.end());
     std::printf("%s %ux%ux%u, %d updates (x%d per step), %d run(s): GPU time %.3f s, median %.2f ms/step; gate closed in %d steps (%.3f s); design moved in %d\n",
                 sc->key.c_str(), grid.nx, grid.ny, grid.nz, a.updates, a.k, a.runs, total / 1000, ms[ms.size() / 2], nClosed, closedMs / 1000, nDesign);
+    std::printf("  wall time of the session %.3f s\n", wallS);
     if (params.sparse) std::printf("  sparse updates: %d of %d; active tiles at the end %.1f%%\n", nSparse, a.updates, 100 * rows.back().active);
     if (nCoarse) std::printf("  updates on a coarser grid: %d of %d\n", nCoarse, a.updates);
     std::printf("  after updates:");

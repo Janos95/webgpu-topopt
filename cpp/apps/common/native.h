@@ -61,6 +61,8 @@ class GpuTimer {
   void resolve(const wgpu::CommandEncoder& enc) const;
   std::vector<double> readMs() const;  // one value per span; call after submit
   const wgpu::QuerySet& querySet() const { return querySet_; }
+  // what resolve() writes: begin and end of each span in ns (16 bytes per span), for a copy in the same encoder
+  const wgpu::Buffer& resolveBuffer() const { return resolve_; }
 
  private:
   const Gpu& gpu_;
