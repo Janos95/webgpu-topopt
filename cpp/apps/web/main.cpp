@@ -446,14 +446,16 @@ EMSCRIPTEN_KEEPALIVE const char* tp_scenes_json() {
   }
   return (s += "]").c_str();
 }
-// out[0..15]: fps, updates/s, rAF rate, budget, kf, cEst, rEst, updates (completed), J, volFrac, stats serial, busy, updates (encoded), loadPad, C, residual
+// out[0..16]: fps, updates/s, rAF rate, budget, kf, cEst, rEst, updates (completed), J, volFrac, stats serial, busy, updates (encoded), loadPad, C, residual,
+// coarse (1 while the half-resolution grid runs: the opening, or after a move of the controls)
 EMSCRIPTEN_KEEPALIVE void tp_status(double* out) {
-  if (!A || !A->solver) { for (int i = 0; i < 16; i++) out[i] = 0; return; }
+  if (!A || !A->solver) { for (int i = 0; i < 17; i++) out[i] = 0; return; }
   if (!A->busy && !A->failed) A->solver->update();  // statistics also arrive while no frames run (paused page)
   const topopt::Stats& st = A->solver->stats();
   const double v[16] = {A->fps, A->updRate, A->rafRate, A->budget, A->kf, A->cEst, A->rEst, double(A->updates), st.J, st.volFrac,
                         double(A->solver->statsSerial()), A->busy ? 1.0 : 0.0, double(A->encoded), double(A->solver->params().loadPad), st.C, st.res};
   for (int i = 0; i < 16; i++) out[i] = v[i];
+  out[16] = A->solver->onCoarseGrid() ? 1.0 : 0.0;
 }
 
 }  // extern "C"

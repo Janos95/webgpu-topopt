@@ -41,7 +41,7 @@ async function init() {
   sceneSel.replaceChildren(...SCENES.map(s => new Option(s.name, s.key)));
   sceneIndex = Math.max(0, SCENES.findIndex(s => s.key === qs.get('scene')));
   sceneSel.value = SCENES[sceneIndex].key;
-  statusPtr = M._malloc(16 * 8);
+  statusPtr = M._malloc(17 * 8);
   if (READBACK) ctx2d = canvas.getContext('2d');
   M.tpPixels = (px, w, h) => { if (ctx2d && w === canvas.width && h === canvas.height) ctx2d.putImageData(new ImageData(new Uint8ClampedArray(px), w, h), 0, 0); };
   M.tpEvent = (kind, text) => {
@@ -111,19 +111,20 @@ function loop(t) {
 
 function readStatus() {
   M._tp_status(statusPtr);
-  const v = M.HEAPF64.subarray(statusPtr >> 3, (statusPtr >> 3) + 16);
+  const v = M.HEAPF64.subarray(statusPtr >> 3, (statusPtr >> 3) + 17);
   return { fps: v[0], updRate: v[1], rafRate: v[2], budget: v[3], kf: v[4], cEst: v[5] < 0 ? null : v[5], rEst: v[6] < 0 ? null : v[6], updates: v[7],
-    stats: v[10] > 0 ? { J: v[8], volFrac: v[9], C: v[14], res: v[15] } : null, loadPad: v[13], encoded: v[12] };
+    stats: v[10] > 0 ? { J: v[8], volFrac: v[9], C: v[14], res: v[15] } : null, loadPad: v[13], encoded: v[12], coarse: v[16] > 0.5 };
 }
 function showStatus() {
   if (!M || failed) return;
   const s = readStatus();
   const parts = [running ? `${s.fps.toFixed(0)} frames/s · ${s.updRate.toFixed(0)} updates/s` : 'paused', `update ${s.updates}`];
   if (s.stats && isFinite(s.stats.volFrac) && !busy) parts.push(`${(100 * s.stats.volFrac).toFixed(1)}% material`);
+  if (s.coarse && !busy) parts.push('half-resolution grid');
   $('status').textContent = parts.join(' · ');
   // for automated tests
   window.__demo = { impl: 'cpp', loadPad: s.loadPad, load, footbridge: !!fb, fps: s.fps, rafRate: s.rafRate, budget: s.budget, kf: s.kf, cEst: s.cEst, rEst: s.rEst,
-    updRate: s.updRate, updates: s.updates, encoded: s.encoded, stats: busy ? null : s.stats, sceneKey: SCENES[sceneIndex].key, NX, NY, NZ, busy, elapsed: (performance.now() - startT) / 1000 };
+    updRate: s.updRate, updates: s.updates, encoded: s.encoded, stats: busy ? null : s.stats, coarse: s.coarse, sceneKey: SCENES[sceneIndex].key, NX, NY, NZ, busy, elapsed: (performance.now() - startT) / 1000 };
 }
 
 // ---- camera basis (as the renderer's setView) and projection to CSS pixels of the stage
