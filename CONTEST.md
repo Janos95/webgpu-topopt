@@ -296,9 +296,25 @@ from 14 to about 11 ms for the first seconds of every scene.
 On a 128x64x64 grid with 16 updates per frame the page reaches about 800 updates/s: 1.2 ms of CPU and launch cost
 per update remain (about 200 direct dispatches).
 
-Stills of the end of the four sessions, baseline left, entry right:
-`scratch/fable/contest/stills/final/all_pairs.png` (same topologies on base, corners and footbridge; the deck's
-arches carry fewer, thicker hangers at a J that is 2.2% lower).
+Stills, baseline left, entry right: the end of the opening in `scratch/fable/contest/stills/final/open_pairs.png`
+(the same topologies on all four scenes), the end of the sessions in `scratch/fable/contest/stills/final/all_pairs.png`
+(the same topologies on base, corners and footbridge).
+
+**The deck differs after its load drag.** The baseline ends with two equal arches of about ten hangers each, the
+entry with unequal arches (the front one half as high, about seven hangers on it), at a settled J that is 2.4%
+lower. The coarse grid settles into that layout during the 100 updates after the move. With fewer coarse updates
+after a move the deck comes out closer to the baseline's, and the sessions get slower (one round each; close-up of
+the deck in `scratch/fable/contest/stills/adapt/deck_closeup.png`: baseline, 60, 100):
+
+| coarse updates after a move (`coarseOnMove`) | 40 | 60 | 100 (the entry) |
+| --- | --- | --- | --- |
+| sessions, GPU s: base / corners / deck / footbridge | 3.10 / 3.87 / 6.29 / 7.19 | 3.06 / 3.78 / 5.56 / 7.69 | 2.96 / 3.69 / 5.26 / 5.73 |
+| settled J | 5.6580 / 4.6994 / 4.4197 / 4.5076 | 5.6553 / 4.6984 / 4.3816 / 4.5108 | 5.6507 / 4.6940 / 4.3118 / 4.4970 |
+| the deck's arches after the drag | nearly equal, as the baseline's | the front one lower | the front one half as high |
+
+I kept 100: the layout has a lower objective and is no less detailed elsewhere, and 40 costs the footbridge a quarter
+of its speed (hand-backs between its three moves). If the deck's layout counts as a degradation, `--set
+coarseOnMove=40` (`DemoOptions::coarseOnMove`, `?move=40`) is the setting that avoids it.
 
 ## Checks (the hand-in commit, built from a clean worktree)
 
