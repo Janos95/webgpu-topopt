@@ -108,6 +108,12 @@ scheme with the entry's dispatches, to separate A from B (table under "Measureme
    state step costs 0.3 ms less (base: 2.7 -> 2.4 ms). When the sparse solver is switched off, the pending update is
    done at once (`128x64x64_base_sparse_switch`: its fingerprints were made with the commit before this point).
 
+12. **A faster rebuild of the active set** (added at 17:55 UTC). The rebuild after every fourth sparse update cost
+   1.05 ms, of which 0.84 ms were the five tile lists: one workgroup each, in which every thread tested a run of
+   about 40 tiles against the bricks one after the other. Now a kernel with a thread per tile sets the flags
+   (`tileflag`) and the one-workgroup kernel only counts and lists them (`tilelist`). The same lists; traces and
+   designs unchanged.
+
 One adjustment of the coarse grid's regions, for equivalence of the designs (`coarseVoidStrip`, demos: 4): on the
 coarse grid the void kept above a ribbon reaches at least four coarse cells beyond the ribbon's edges. Without it the
 half-resolution grid grows an arch beside and above the footbridge deck when the clearance box is pushed under it (the

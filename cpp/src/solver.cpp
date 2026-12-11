@@ -1010,9 +1010,12 @@ struct Solver::Impl {
       out.push_back(named(opOf(pipe("nodemaskc", 0), {}, brickU, {{1, cl.MASK}, {2, Db}, {3, actMask[l]}}, ceilDiv(cl.maskStride, 64), cl.nny, cl.nnz, {{4, gpu::Res(actMaskU[l])}}),
                           "nodemaskc", 2 * actMask[l].GetSize()));
     }
-    for (Tiling* tl : {&tNode, &tElem, &tElemU, &tCoarse, &tDesign})
-      out.push_back(named(opOf(pipe("tilelist", 0), {}, brickU, {{1, tl->U}, {2, tl == &tElemU ? DUb : Db}, {3, tl->flags}, {4, COUNTS}, {5, tl->list}}, 1, 1, 1),
-                          "tilelist @L0"));
+    // (the flags with a thread per tile, then the list in one workgroup: the rebuild runs in every fourth sparse update)
+    for (Tiling* tl : {&tNode, &tElem, &tElemU, &tCoarse, &tDesign}) {
+      const uint32_t fw = ceilDiv(tl->count(), 256), fx = std::min(fw, 32768u);
+      out.push_back(named(opOf(pipe("tileflag", 0), {}, brickU, {{1, tl->U}, {2, tl == &tElemU ? DUb : Db}, {3, tl->flags}}, fx, ceilDiv(fw, fx), 1), "tileflag @L0"));
+      out.push_back(named(opOf(pipe("tilelist", 0), {}, tl->U, {{3, tl->flags}, {4, COUNTS}, {5, tl->list}}, 1, 1, 1), "tilelist @L0"));
+    }
     for (int i = 0; i < 5 && blurSkip[0]; i++) {
       const auto gr = blurGroups(BLUR_AXIS[i]);
       const uint64_t nwg = std::max<uint64_t>(1, (uint64_t(gr[0]) * gr[1] * gr[2] + 255) / 256);

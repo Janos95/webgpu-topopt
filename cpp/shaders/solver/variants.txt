@@ -91,6 +91,7 @@ brickdil
 nodemask
 nodemaskc
 tilelist
+tileflag
 spmode
 redvoid
 zerou
