@@ -418,7 +418,7 @@ moves, which are 76 and 116 updates apart in the script.
   right after one; five of them and the footbridge's session repeated with the hand-in build, with the same final
   J as before points 10 to 14): no non-finite J, at most 19 closed-gate full-grid updates in a row, designs recover.
 - `scratch/fable/contest/soak.mjs` (the page in headless Chromium: random drags of the load, the spline handles
-  and the clearance box and scene switches; 26 runs with 962 actions in all, the last three with the hand-in
+  and the clearance box and scene switches; 27 runs with 1032 actions in all, the last four (one of 70 actions at 512x256x256) with the hand-in
   build, at 256x128x128, 384x192x192 and 512x256x256): the updates always advance, J stays
   finite, 56 to 62 frames/s, console clean. `page_check.mjs` also passes at 256 and with `?sparse=0`,
   `?coarse=0&move=0` and `?coarseview=blocks`.
@@ -462,7 +462,9 @@ moves, which are 76 and 116 updates apart in the script.
   them on at every size: the fingerprint cases, which are small grids, would not cover them otherwise.
 - Memory is unchanged (2.9 GiB, 4.0 GiB on the footbridge); 1024x512x512 does not fit in 16 GB (dense storage).
 - The guard relies on WGSL's rule that `workgroup_id` and uniform-buffer values are uniform (an early return before
-  `workgroupBarrier()` is then allowed). Checked with Dawn's Tint natively and in Chromium; not on other browsers.
+  `workgroupBarrier()` is then allowed). Checked with Dawn's Tint natively and in Chromium; not on other browsers. The masks
+  of points 10, 13 and 14 return early on values read from read-only storage buffers, which the same rule covers
+  (accepted by Tint; same caveat).
 - The page figures are from headless Chromium with the readback path. In a window the compositor shares the GPU.
 
 ## What I tried and dropped (measured)
