@@ -128,6 +128,7 @@ export class TopOpt3DFast extends TopOpt3D {
   }
   // volFrac is mean(phi^2) (quadratic volume cost); phiMean is mean(phi)
   objFromS(S, base = SL.STATS) {
+    if (this.useRibbonLoad && S[SL.FF] > 0) this.fNorm = Math.sqrt(S[SL.FF]);
     const st = super.objFromS(S, base);
     st.phiMean = S[base + 6] / this.N;
     return st;
@@ -172,9 +173,10 @@ export class TopOpt3DFast extends TopOpt3D {
     const ub = this.device.createBuffer({ size: ab.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.device.queue.writeBuffer(ub, 0, new Uint8Array(ab));
     const entries = [{ binding: 0, resource: { buffer: ub } }];
-    for (const [k, b] of Object.entries(binds)) entries.push({ binding: +k, resource: { buffer: b } });
+    const toRes = b => ('size' in b ? { buffer: b } : b);
+    for (const [k, b] of Object.entries(binds)) entries.push({ binding: +k, resource: toRes(b) });
     if (extraUniforms) {
-      for (const [k, b] of Object.entries(extraUniforms)) entries.push({ binding: +k, resource: { buffer: b } });
+      for (const [k, b] of Object.entries(extraUniforms)) entries.push({ binding: +k, resource: toRes(b) });
     }
     const bindGroup = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries });
     o = { pipeline, bindGroup, wx: gx, wy: gy, wz: gz, key };
@@ -250,6 +252,10 @@ export class TopOpt3DFast extends TopOpt3D {
     this.device.queue.writeBuffer(this.padU, 0, new Uint32Array(8));
     this.padMoveU = this.device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.padSave = null; this.padPrev = null;
+    this.useRegions = false; this.useRibbonLoad = false;
+    this.regMask = null; this.phiSave = null; this.regU = null;
+    this.loadTex = null; this.loadTexView = null;
+    this._lastPrims = null; this._lastTotalF = 1; this._lastRibbonLoad = false;
 
     this.E = this.buf((o.packE ? lv0.neP : N) * F);
     const K0 = computeK0_3d(o.nu);
@@ -360,6 +366,7 @@ export class TopOpt3DFast extends TopOpt3D {
   }
 
   setPatchLoad({ cx, cy, cz, w, wz, F }) {
+    if (this.useRibbonLoad) { this.useRibbonLoad = false; this.progs.clear(); }
     const nx = this.nelx + 1, ny = this.nely + 1, nz = this.nelz + 1;
     const iy = Math.min(ny - 1, Math.max(0, Math.round(cy * this.nely)));
     const hw = w * this.nelx / 2;
@@ -427,6 +434,162 @@ export class TopOpt3DFast extends TopOpt3D {
     return ['restore', 'save'].map(m => this.op3D(`f3_padmove_${m}`, () => WF.padMoveShader(m),
       this.dpWords(), { 1: this.phi, 2: this.padSave }, wx, wy, 1, { 9: this.padMoveU }));
   }
+
+  // ------------------------------------------------------------------ generalized primitive regions + distributed ribbon load
+  clearRegions() {
+    if (this.useRegions || this.useRibbonLoad) {
+      this.useRegions = false;
+      this.useRibbonLoad = false;
+      this._lastPrims = null;
+      this.progs.clear();
+    }
+  }
+  _ensureRegionBuffers(needRibbonLoad) {
+    if (!this.regMask) {
+      this.regMask = this.buf((this.N >> 4) * 4);
+      this.phiSave = this.buf(this.N * 4);
+      this.regU = this.device.createBuffer({ size: 64 + WF.MAX_PRIMS * 48, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      this._regAB = new ArrayBuffer(64 + WF.MAX_PRIMS * 48);
+    }
+    if (needRibbonLoad && !this.loadTex) {
+      const lv0 = this.levels[0];
+      this.loadTex = this.device.createTexture({
+        size: [lv0.nnx, lv0.nnz],
+        format: 'r32uint',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+      });
+      this.loadTexView = this.loadTex.createView();
+    }
+  }
+  opRegU(key, codeFn, ubuf, binds, gx, gy, gz = 1) {
+    const bk = Object.entries(binds).map(([k, b]) => k + ':' + this.id(b)).join(',');
+    const okey = `${key}|U${this.id(ubuf)}|${bk}|${gx},${gy},${gz}`;
+    let o = this.ops.get(okey);
+    if (o) return o;
+    const pipeline = this.pipe(key, codeFn);
+    const toRes = b => ('size' in b ? { buffer: b } : b);
+    const entries = [{ binding: 0, resource: { buffer: ubuf } }];
+    for (const [k, b] of Object.entries(binds)) entries.push({ binding: +k, resource: toRes(b) });
+    o = { pipeline, bindGroup: this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }), wx: gx, wy: gy, wz: gz, key };
+    this.ops.set(okey, o);
+    return o;
+  }
+  _writeRegionUniforms(prims, { initOnly = false, ribbonLoad = false, totalF = 1.0 } = {}) {
+    const h = 1 / this.nely;
+    const count = Math.min(prims.length, WF.MAX_PRIMS);
+    const dv = new DataView(this._regAB);
+    new Uint32Array(this._regAB, 0, 16).fill(0);
+    let gMinX = 1e9, gMinY = 1e9, gMinZ = 1e9, gMaxX = -1e9, gMaxY = -1e9, gMaxZ = -1e9;
+    const lv0 = this.levels[0];
+    let lix0 = lv0.nnx, lix1 = 0, liy0 = lv0.nny, liy1 = 0, liz0 = lv0.nnz, liz1 = 0, hasLoaded = false;
+    const cl = (v, n) => Math.min(n - 1, Math.max(0, v));
+
+    for (let k = 0; k < count; k++) {
+      const pr = prims[k];
+      const off = 64 + k * 48;
+      const a = pr.a, b = pr.b || pr.a;
+      const r = pr.r || 0, t = pr.t || 0;
+      dv.setFloat32(off + 0, a[0], true); dv.setFloat32(off + 4, a[1], true); dv.setFloat32(off + 8, a[2], true); dv.setFloat32(off + 12, r, true);
+      dv.setFloat32(off + 16, b[0], true); dv.setFloat32(off + 20, b[1], true); dv.setFloat32(off + 24, b[2], true); dv.setFloat32(off + 28, t, true);
+      const hrCells = pr.kind === 2 && pr.headroom > 0 ? Math.min(65535, Math.max(0, Math.round(pr.headroom / h))) : 0;
+      const hrFracU = pr.kind === 2 && pr.headroomWidthFrac > 0 ? Math.min(65535, Math.max(1, Math.round(pr.headroomWidthFrac * 1000))) : 0;
+      const extra = hrCells > 0 ? ((hrFracU << 16) | hrCells) >>> 0 : 0;
+      dv.setUint32(off + 32, pr.kind, true); dv.setUint32(off + 36, pr.role, true); dv.setUint32(off + 40, pr.flags || 0, true); dv.setUint32(off + 44, extra, true);
+
+      let x0, y0, z0, x1, y1, z1;
+      if (pr.kind === 1) { // box
+        x0 = Math.min(a[0], b[0]); y0 = Math.min(a[1], b[1]); z0 = Math.min(a[2], b[2]);
+        x1 = Math.max(a[0], b[0]); y1 = Math.max(a[1], b[1]); z1 = Math.max(a[2], b[2]);
+      } else if (pr.kind === 2) { // ribbon segment
+        const hrMul = hrCells > 0 && hrFracU > 0 ? Math.max(1, hrFracU * 0.001) : 1;
+        const pad = r * hrMul + h;
+        x0 = Math.min(a[0], b[0]) - pad; x1 = Math.max(a[0], b[0]) + pad;
+        z0 = Math.min(a[2], b[2]) - pad; z1 = Math.max(a[2], b[2]) + pad;
+        y0 = Math.min(a[1], b[1]) - t - 2 * h; y1 = Math.max(a[1], b[1]) + (hrCells + 2) * h;
+        if (ribbonLoad && ((pr.flags || 0) & 1)) {
+          hasLoaded = true;
+          const thickC = Math.max(1, Math.round(t / h));
+          lix0 = Math.min(lix0, cl(Math.floor(x0 / h) - 1, lv0.nnx));
+          lix1 = Math.max(lix1, cl(Math.ceil(x1 / h) + 1, lv0.nnx));
+          liy0 = Math.min(liy0, cl(Math.floor(Math.min(a[1], b[1]) / h) - 2, lv0.nny));
+          liy1 = Math.max(liy1, cl(Math.max(Math.ceil(Math.max(a[1], b[1]) / h) + 2, thickC + 1), lv0.nny));
+          liz0 = Math.min(liz0, cl(Math.floor(z0 / h) - 1, lv0.nnz));
+          liz1 = Math.max(liz1, cl(Math.ceil(z1 / h) + 1, lv0.nnz));
+        }
+      } else if (pr.kind === 3) { // capsule
+        x0 = Math.min(a[0], b[0]) - r; x1 = Math.max(a[0], b[0]) + r;
+        y0 = Math.min(a[1], b[1]) - r; y1 = Math.max(a[1], b[1]) + r;
+        z0 = Math.min(a[2], b[2]) - r; z1 = Math.max(a[2], b[2]) + r;
+      } else { // sphere
+        x0 = a[0] - r; x1 = a[0] + r; y0 = a[1] - r; y1 = a[1] + r; z0 = a[2] - r; z1 = a[2] + r;
+      }
+      if (x0 < gMinX) gMinX = x0; if (y0 < gMinY) gMinY = y0; if (z0 < gMinZ) gMinZ = z0;
+      if (x1 > gMaxX) gMaxX = x1; if (y1 > gMaxY) gMaxY = y1; if (z1 > gMaxZ) gMaxZ = z1;
+    }
+    if (count === 0) { gMinX = gMinY = gMinZ = 1; gMaxX = gMaxY = gMaxZ = 0; }
+    else { gMinX -= 2 * h; gMinY -= 2 * h; gMinZ -= 2 * h; gMaxX += 2 * h; gMaxY += 2 * h; gMaxZ += 2 * h; }
+
+    dv.setUint32(0, this.nelx, true); dv.setUint32(4, this.nely, true); dv.setUint32(8, this.nelz, true); dv.setUint32(12, count, true);
+    dv.setFloat32(16, h, true); dv.setUint32(20, initOnly ? 1 : 0, true); dv.setUint32(24, lv0.nnx, true); dv.setUint32(28, lv0.nny, true);
+    dv.setFloat32(32, gMinX, true); dv.setFloat32(36, gMinY, true); dv.setFloat32(40, gMinZ, true); dv.setFloat32(44, lv0.nnz, true);
+    dv.setFloat32(48, gMaxX, true); dv.setFloat32(52, gMaxY, true); dv.setFloat32(56, gMaxZ, true); dv.setFloat32(60, totalF, true);
+    this.device.queue.writeBuffer(this.regU, 0, new Uint8Array(this._regAB, 0, 64 + count * 48));
+
+    if (ribbonLoad) {
+      const ab = new ArrayBuffer(48), ldv = new DataView(ab);
+      if (!hasLoaded) { lix0 = 1; lix1 = 0; liy0 = 1; liy1 = 0; liz0 = 1; liz1 = 0; }
+      [lv0.nnx, lv0.nny, lv0.nnz, liy0, lix0, lix1, liz0, liz1].forEach((v, i) => ldv.setUint32(i * 4, v, true));
+      ldv.setFloat32(32, 0, true);
+      ldv.setUint32(36, liy1, true);
+      this.device.queue.writeBuffer(this.loadU, 0, new Uint8Array(ab));
+    }
+  }
+  opRegionUpdate() {
+    const totalW = (this.nelx >> 4) * this.nely * this.nelz;
+    const nwg = Math.max(1, Math.ceil(totalW / 256)), wx = Math.min(nwg, 32768), wy = Math.ceil(nwg / wx);
+    return this.opRegU('f3_regupd', WF.regionUpdateShader, this.regU,
+      { 1: this.phi, 2: this.phiSave, 3: this.regMask }, wx, wy, 1);
+  }
+  opRibbonLoadOps(totalF = 1.0, scaleMode = 1) {
+    const lv0 = this.levels[0];
+    const gx = Math.ceil(lv0.nnx / 16), gz = Math.ceil(lv0.nnz / 16);
+    const p1 = this.opRegU('f3_loadmap', WF.buildLoadMapShader, this.regU,
+      { 1: lv0.MASK, 2: this.loadTexView, 3: this.PART_BIG }, gx, gz, 1);
+    const p2 = this.op3D('f3_finload', WF.finalizeLoadShader,
+      [['u', gx * gz], ['u', scaleMode], ['f', totalF], ['u', 0]],
+      { 1: this.PART_BIG, 2: this.S }, 1, 1, 1);
+    return [p1, p2];
+  }
+  // Set prescribed solid/void primitives and optional distributed top-surface ribbon load.
+  // Pass `encode` (GPUCommandEncoder) to fuse into a frame command buffer with zero extra submit.
+  setPrimitives(prims, { ribbonLoad = true, totalF = 1.0, encode = null, initOnly = false, rebuild = true, scaleMode = null } = {}) {
+    this._ensureRegionBuffers(ribbonLoad);
+    const prevReg = this.useRegions, prevRib = this.useRibbonLoad;
+    this.useRegions = true;
+    this.useRibbonLoad = !!ribbonLoad;
+    if (prevReg !== this.useRegions || prevRib !== this.useRibbonLoad) this.progs.clear();
+    this._lastPrims = prims;
+    this._lastTotalF = totalF;
+    this._lastRibbonLoad = !!ribbonLoad;
+    this._writeRegionUniforms(prims, { initOnly, ribbonLoad, totalF });
+
+    const shouldRun = !!encode || this.iter > 0 || initOnly;
+    if (!shouldRun) return;
+    const sm = scaleMode !== null ? scaleMode : (initOnly ? 1 : 2);
+    const ops = [this.opRegionUpdate()];
+    if (ribbonLoad) ops.push(...this.opRibbonLoadOps(totalF, sm));
+    if (rebuild && !initOnly && (!!encode || this.iter > 0)) ops.push(this.interpOp(), ...this.hierarchyOps());
+    if (encode) {
+      this.encode(encode, [{ name: 'ctrl', ops }]);
+    } else {
+      const enc = this.device.createCommandEncoder();
+      this.encode(enc, [{ name: 'ctrl', ops }]);
+      this.device.queue.submit([enc.finish()]);
+    }
+    if (!ribbonLoad) {
+      this.device.queue.writeBuffer(this.S, WF.SL_FAST.DOBJ_DIRTY * 4, new Float32Array([1]));
+    }
+  }
   loadOps(load) { this.setPatchLoad(load); return []; }
   setPhi(arr) {
     super.setPhi(arr);
@@ -485,21 +648,22 @@ export class TopOpt3DFast extends TopOpt3D {
   } = {}) {
     const lv = this.levels[l];
     const analyticLoad = (mode === 'resid' && l === 0 && B === this.f);
+    const ribbonLoad = analyticLoad && !!this.useRibbonLoad;
     const doJac0 = (mode === 'resid' && !!zTmpOut);
     const yF16 = f16Y !== null ? f16Y : (mode === 'resid' && Y === this.r && !!this.o.packL0R);
     const bF16 = f16B !== null ? f16B : (mode === 'resid' && !analyticLoad && lv.f16B);
     const zF16 = doJac0 && lv.f16X;
-    const usesS = f16X || yF16 || (mode === 'resid' && !analyticLoad && bF16) || zF16;
+    const usesS = f16X || yF16 || (mode === 'resid' && !analyticLoad && bF16) || zF16 || ribbonLoad;
     const binds = { 1: X, 2: Y, 4: lv.E, 5: lv.MASK };
     if (mode === 'resid' && !analyticLoad) binds[3] = B;
     if (usesS) binds[6] = this.S;
     if (doJac0) binds[7] = zTmpOut;
-    const extraU = analyticLoad ? { 9: this.loadU } : null;
+    const extraU = analyticLoad ? (ribbonLoad ? { 9: this.loadU, 10: this.loadTexView } : { 9: this.loadU }) : null;
     const gx = Math.ceil(lv.nnx / 15), gy = Math.ceil(lv.nny / 15), gz = Math.ceil(lv.nnz / lv.bz);
     const words = [...this.gridWords(lv), ['f', omega0], ['u', 0], ['u', 0], ['u', 0]];
-    const key = `f3_${mode}_${analyticLoad ? 'L' : 'B'}_j${doJac0 ? 1 : 0}_x${f16X ? 1 : 0}_y${yF16 ? 1 : 0}_b${bF16 ? 1 : 0}_z${zF16 ? 1 : 0}_e${lv.f16E ? 1 : 0}_s${scXSlot}_${scYSlot}_bz${lv.bz}_es${lv.eScale}_nu${this.o.nu}`;
+    const key = `f3_${mode}_${analyticLoad ? (ribbonLoad ? 'RL' : 'L') : 'B'}_j${doJac0 ? 1 : 0}_x${f16X ? 1 : 0}_y${yF16 ? 1 : 0}_b${bF16 ? 1 : 0}_z${zF16 ? 1 : 0}_e${lv.f16E ? 1 : 0}_s${scXSlot}_${scYSlot}_bz${lv.bz}_es${lv.eScale}_nu${this.o.nu}`;
     return this.op3D(key, () => WF.matvecResidShader(this.o.nu, {
-      mode, analyticLoad, doJac0, bz: lv.bz,
+      mode, analyticLoad, ribbonLoad, doJac0, bz: lv.bz,
       f16X, f16Y: yF16, f16B: bF16, f16Z: zF16, f16E: lv.f16E, eScale: lv.eScale,
       scXSlot, scYSlot, bScaleMul: lv.bScaleMul,
     }), words, binds, gx, gy, gz, extraU);
@@ -625,17 +789,20 @@ export class TopOpt3DFast extends TopOpt3D {
 
   opVUpdateAEStats(vIn, Z, vOut, sRZ, sPQ, statsBase, rrSlot, doUpdate = true, cgMeta = null, { f16Z = null, commitScales = false } = {}) {
     const lv = this.levels[0];
+    const ribbonLoad = !!this.useRibbonLoad;
     const zF16 = doUpdate && (f16Z !== null ? f16Z : (Z === this.z ? !!this.o.packL0Z : !!this.o.packP));
     const f16AE = !!this.o.packAE;
     const gx = Math.ceil(lv.nex / 16), gy = Math.ceil(lv.ney / 16), gz = Math.ceil(lv.nez / lv.bz);
     const words = [...this.gridWords(lv), ['u', sRZ], ['u', sPQ], ['f', 1 / (this.Cref || 1)], ['u', 0]];
     const binds = { 1: vIn, 3: lv.E, 4: lv.MASK, 7: this.AE, 8: this.PART_BIG };
     if (doUpdate) Object.assign(binds, { 2: Z, 5: this.S, 6: vOut });
-    const key = `f3_vupdae_${doUpdate ? 'U' : 'E'}_z${zF16 ? 1 : 0}_e${lv.f16E ? 1 : 0}_a${f16AE ? 1 : 0}_bz${lv.bz}_nu${this.o.nu}`;
+    else if (ribbonLoad) binds[5] = this.S;
+    const extraU = ribbonLoad ? { 9: this.loadU, 10: this.loadTexView } : { 9: this.loadU };
+    const key = `f3_vupdae_${doUpdate ? 'U' : 'E'}${ribbonLoad ? '_rl' : ''}_z${zF16 ? 1 : 0}_e${lv.f16E ? 1 : 0}_a${f16AE ? 1 : 0}_bz${lv.bz}_nu${this.o.nu}`;
     const p1 = this.op3D(key, () => WF.vUpdateAEStatsShader(this.o.nu, {
-      doUpdate, bz: lv.bz, f16Z: zF16, f16E: lv.f16E, eScale: lv.eScale,
+      doUpdate, ribbonLoad, bz: lv.bz, f16Z: zF16, f16E: lv.f16E, eScale: lv.eScale,
       f16AE, aeScale: this.aeScale,
-    }), words, binds, gx, gy, gz, { 9: this.loadU });
+    }), words, binds, gx, gy, gz, extraU);
     const gw = this.gateWords();
     const gslot = gw[0][1], gmax = gw[1][1], ffslot = gw[2][1];
     const sPrevOpen = cgMeta ? cgMeta.sPrevOpen : 0;
@@ -819,7 +986,8 @@ export class TopOpt3DFast extends TopOpt3D {
   opGradBlurX(OUT, { doObj = false, statsBase = SL.STATS } = {}) {
     const lv0 = this.levels[0];
     const o = this.o;
-    const usePad = this.useLoadPad;
+    const useRegions = !!this.useRegions;
+    const usePad = !useRegions && this.useLoadPad;
     const f16AE = !!o.packAE;
     const f16Out = !!o.packDesign;
     const gScale = f16Out ? this.gScale : 1.0;
@@ -827,12 +995,13 @@ export class TopOpt3DFast extends TopOpt3D {
     const gx = Math.ceil(lv0.nex / 256), gy = lv0.ney, gz = Math.ceil(lv0.nez / bz);
     const binds = { 1: this.phi, 2: this.AE, 3: OUT };
     if (doObj) binds[5] = this.PART_BIG;
+    if (useRegions) binds[8] = this.regMask;
     const extraU = usePad ? { 8: this.padU } : null;
-    const key = `f3_gradbx_p${o.sdsPasses}_w${o.sdsW}_pd${usePad ? 1 : 0}_o${doObj ? 1 : 0}_a${f16AE ? 1 : 0}_d${f16Out ? 1 : 0}_gs${gScale}_bz${bz}`;
+    const key = `f3_gradbx_p${o.sdsPasses}_w${o.sdsW}_pd${useRegions ? 2 : (usePad ? 1 : 0)}_o${doObj ? 1 : 0}_a${f16AE ? 1 : 0}_d${f16Out ? 1 : 0}_gs${gScale}_bz${bz}`;
     const p1 = this.op3D(key,
       () => WF.gradBlurXShader({
         passes: o.sdsPasses, w: o.sdsW, doObj, bz,
-        f16AE, aeScale: this.aeScale, f16Out, gScale, usePad,
+        f16AE, aeScale: this.aeScale, f16Out, gScale, usePad, useRegions,
       }),
       this.dpWords(), binds, gx, gy, gz, extraU);
     if (!doObj) return [p1];
@@ -843,7 +1012,9 @@ export class TopOpt3DFast extends TopOpt3D {
   opBlur1dWide(axis, X, Y, { fuseScale = false, applyPadMask = false } = {}) {
     const lv0 = this.levels[0];
     const o = this.o;
-    const usePad = !!(applyPadMask && this.useLoadPad && axis === 2 && !fuseScale);
+    const maskHere = !!(applyPadMask && axis === 2 && !fuseScale);
+    const useRegions = maskHere && !!this.useRegions;
+    const usePad = maskHere && !useRegions && this.useLoadPad;
     const f16XY = !!o.packDesign;
     const gInvScale = (f16XY && fuseScale) ? (1.0 / this.gScale) : 1.0;
     const dScale = (f16XY && fuseScale) ? this.dScale : 1.0;
@@ -856,12 +1027,13 @@ export class TopOpt3DFast extends TopOpt3D {
     if (fuseScale) words[WF.MV_WORD] = ['f', o.sdsTau];
     const binds = { 1: X, 2: Y };
     if (fuseScale) binds[3] = this.phi;
+    if (useRegions) binds[8] = this.regMask;
     const extraU = usePad ? { 8: this.padU } : null;
-    const key = `f3_blur${axis}_p${o.sdsPasses}_w${o.sdsW}_sc${fuseScale ? 1 : 0}_pd${usePad ? 1 : 0}_d${f16XY ? 1 : 0}_gi${gInvScale}_ds${dScale}`;
+    const key = `f3_blur${axis}_p${o.sdsPasses}_w${o.sdsW}_sc${fuseScale ? 1 : 0}_pd${useRegions ? 2 : (usePad ? 1 : 0)}_d${f16XY ? 1 : 0}_gi${gInvScale}_ds${dScale}`;
     return this.op3D(key,
       () => WF.blur1dWideShader(axis, {
         passes: o.sdsPasses, w: o.sdsW, fuseScale,
-        f16XY, gInvScale, dScale, usePad,
+        f16XY, gInvScale, dScale, usePad, useRegions,
       }),
       words, binds, gx, gy, gz, extraU);
   }
@@ -889,7 +1061,8 @@ export class TopOpt3DFast extends TopOpt3D {
   opSelectRelaxInterp(D, sb, { mode = 'rb0', useStep = true, writeE = true, fusePoolE1 = false } = {}) {
     const lv0 = this.levels[0];
     const lv1 = this.levels[1];
-    const usePad = this.useLoadPad;
+    const useRegions = !!this.useRegions;
+    const usePad = !useRegions && this.useLoadPad;
     const f16AE = !!this.o.packAE;
     const f16D = !!this.o.packDesign;
     const dInvScale = f16D ? (1.0 / this.dScale) : 1.0;
@@ -902,13 +1075,14 @@ export class TopOpt3DFast extends TopOpt3D {
     if (mode === 'jacobi') binds[5] = this.phiR;
     if (writeE) binds[6] = this.E;
     if (doPool1) binds[7] = lv1.E;
+    if (useRegions) binds[8] = this.regMask;
     const extraU = usePad ? { 8: this.padU } : null;
-    const key = `f3_sri_${mode}_st${useStep ? 1 : 0}_e${writeE ? 1 : 0}_p1${doPool1 ? 1 : 0}_pd${usePad ? 1 : 0}_a${f16AE ? 1 : 0}_d${f16D ? 1 : 0}_fe${f16E ? 1 : 0}_di${dInvScale}_bz${bz}`;
+    const key = `f3_sri_${mode}_st${useStep ? 1 : 0}_e${writeE ? 1 : 0}_p1${doPool1 ? 1 : 0}_pd${useRegions ? 2 : (usePad ? 1 : 0)}_a${f16AE ? 1 : 0}_d${f16D ? 1 : 0}_fe${f16E ? 1 : 0}_di${dInvScale}_bz${bz}`;
     return this.op3D(key,
       () => WF.selectRelaxInterpShader({
         mode, useStep, writeE, fusePoolE1: doPool1, bz,
         f16AE, aeScale: this.aeScale, f16D, dInvScale, f16E,
-        eScale0: lv0.eScale, eScale1: lv1 ? lv1.eScale : 1024.0, usePad,
+        eScale0: lv0.eScale, eScale1: lv1 ? lv1.eScale : 1024.0, usePad, useRegions,
       }),
       this.dpWords(sb), binds, gx, gy, gz, extraU);
   }
@@ -942,12 +1116,14 @@ export class TopOpt3DFast extends TopOpt3D {
 
   statsOps(X = this.v, R = this.r, base = SL.STATS) {
     const lv0 = this.levels[0];
+    const ribbonLoad = !!this.useRibbonLoad;
     const f16R = (R === this.r) && !!this.o.packL0R;
     const nparts = Math.min(this.maxParts, Math.max(1, Math.ceil(lv0.nn / 256)));
     const binds = { 1: this.PART_BIG, 2: X, 3: R, 4: lv0.MASK };
-    if (f16R) binds[5] = this.S;
-    const p1 = this.op3D(`f3_soastats_r${f16R ? 1 : 0}`, () => WF.soaStatsShader({ f16R }), this.gridWords(lv0),
-      binds, nparts, 1, 1, { 9: this.loadU });
+    if (f16R || ribbonLoad) binds[5] = this.S;
+    const extraU = ribbonLoad ? { 9: this.loadU, 10: this.loadTexView } : { 9: this.loadU };
+    const p1 = this.op3D(`f3_soastats_r${f16R ? 1 : 0}${ribbonLoad ? '_rl' : ''}`, () => WF.soaStatsShader({ f16R, ribbonLoad }), this.gridWords(lv0),
+      binds, nparts, 1, 1, extraU);
     const p2 = this.opReduceFinalFast(nparts, [base, base + 1, base + 2, -1]);
     return [p1, p2, ...this.opDobjFast(base)];
   }
@@ -1003,8 +1179,9 @@ export class TopOpt3DFast extends TopOpt3D {
       pr = { init, batch };
       this.progs.set(key, pr);
     }
-    const fn = this.fNorm || 1;
     let res = await this.submit([{ name: 'solve', ops: pr.init }]);
+    if (this.useRibbonLoad && res.S[SL.FF] > 0) this.fNorm = Math.sqrt(res.S[SL.FF]);
+    const fn = this.fNorm || 1;
     let it = 0;
     let rel = Math.sqrt(Math.max(res.S[base + 4], 0)) / fn;
     while (rel > tol && it < maxIt) {
@@ -1032,7 +1209,13 @@ export class TopOpt3DFast extends TopOpt3D {
     if (this.lastFy !== undefined) this.initDynScalesFromFy(this.lastFy);
     this.updateLoadPad();
     this.padPrev = null; // phi was just re-initialized: nothing to restore
-    if (this.useLoadPad) {
+    if (this.useRegions && this._lastPrims) {
+      this._writeRegionUniforms(this._lastPrims, { initOnly: true, ribbonLoad: this.useRibbonLoad, totalF: this._lastTotalF });
+      const ops = [this.opRegionUpdate()];
+      if (this.useRibbonLoad) ops.push(...this.opRibbonLoadOps(this._lastTotalF, 1));
+      await this.submit([{ name: 'reg_init', ops }], { read: false });
+      this._writeRegionUniforms(this._lastPrims, { initOnly: false, ribbonLoad: this.useRibbonLoad, totalF: this._lastTotalF });
+    } else if (this.useLoadPad) {
       await this.submit([{ name: 'pad', ops: this.opMovePad() }], { read: false });
       // under the initial pad there was never any design (only the uniform start value): moving away leaves void
       const e = this.device.createCommandEncoder(); e.clearBuffer(this.padSave); this.device.queue.submit([e.finish()]);
@@ -1041,6 +1224,7 @@ export class TopOpt3DFast extends TopOpt3D {
     await this.tightSolve(1e-6, 400);
     const r = await this.submit([{ name: 's', ops: this.auditEvalOps() }]);
     this.Cref = r.S[SL.STATS];
+    if (this.useRibbonLoad && r.S[SL.FF] > 0) this.fNorm = Math.sqrt(r.S[SL.FF]);
     this.device.queue.writeBuffer(this.S, WF.SL_FAST.DOBJ_DIRTY * 4, new Float32Array([0, 0]));
     this.progs.clear();
     this.iter = 0;
@@ -1185,7 +1369,7 @@ export class TopOpt3DFast extends TopOpt3D {
       design.push(maybeInd(this.opBlur1dWide(2, this.dY, this.dX, { fuseScale: true }), WF.IND_GROUP.DESIGN));
       design.push(maybeInd(this.opBlur1dWide(0, this.dX, this.dY), WF.IND_GROUP.DESIGN));
       design.push(maybeInd(this.opBlur1dWide(1, this.dY, this.dX), WF.IND_GROUP.DESIGN));
-      design.push(maybeInd(this.opBlur1dWide(2, this.dX, this.dY, { applyPadMask: this.useLoadPad }), WF.IND_GROUP.DESIGN));
+      design.push(maybeInd(this.opBlur1dWide(2, this.dX, this.dY, { applyPadMask: this.useLoadPad || this.useRegions }), WF.IND_GROUP.DESIGN));
       for (const op of this.opMmEvalSelect(this.dY, sb)) {
         design.push(maybeInd(op, WF.IND_GROUP.DESIGN));
       }
@@ -1270,5 +1454,28 @@ export class TopOpt3DFast extends TopOpt3D {
     for (let t = 0; t < this.o.mmInner; t++) st.choice.push(res.S[SL.MM + 8 * t + 5]);
     st.times = res.times;
     return st;
+  }
+
+  // Release all GPU buffers/textures owned by this solver instance.
+  destroy() {
+    const seen = new Set();
+    const drop = v => {
+      if (!v || typeof v !== 'object' || seen.has(v)) return;
+      seen.add(v);
+      if (typeof v.destroy === 'function' && (v instanceof GPUBuffer || v instanceof GPUTexture || v instanceof GPUQuerySet)) {
+        try { v.destroy(); } catch {}
+        return;
+      }
+      if (Array.isArray(v)) { for (const x of v) drop(x); return; }
+      if (v instanceof Map) { for (const x of v.values()) drop(x); return; }
+      if (v.constructor === Object) { for (const x of Object.values(v)) drop(x); }
+    };
+    for (const [k, v] of Object.entries(this)) {
+      if (k === 'device') continue;
+      drop(v);
+    }
+    this.progs?.clear();
+    this.ops?.clear();
+    this.ubufs?.clear();
   }
 }

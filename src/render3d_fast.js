@@ -68,7 +68,7 @@ export class VolumeRendererFast {
     this.sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' });
     this.out = device.createBuffer({ size: width * height * 4, usage: S | GPUBufferUsage.COPY_SRC });
     this.rb = device.createBuffer({ size: width * height * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    this.U = device.createBuffer({ size: 512, usage: U });
+    this.U = device.createBuffer({ size: 576, usage: U });
     // brick grid: one u32 per brick, low 8 bits = ceil(255 * max of the display volume over the brick + 1-cell halo)
     this.bd = brick ? [Math.ceil(nx / brick), Math.ceil(ny / brick), Math.ceil(nz / brick)] : [1, 1, 1];
     this.BR = device.createBuffer({ size: this.bd[0] * this.bd[1] * this.bd[2] * 4, usage: S | GPUBufferUsage.COPY_DST });
@@ -143,7 +143,8 @@ export class VolumeRendererFast {
   }
   // cam: {az, el (radians), dist, fov (deg), target [x,y,z], sigma, power} in domain units (height = 1); load: {cx, cy, cz, w, wz, F}
   // supports: [{rect: [x0,y0,z0,x1,y1,z1]}] normalized (up to 4), drawn as hatched violet slabs
-  setView(cam, load, supports = [{ rect: [0, 0, 0, 0, 1, 1] }]) {
+  // extra: optional { clearBox: { enabled, cx, cy, cz, sx, sy, sz, min, max, highlight } } in domain units
+  setView(cam, load, supports = [{ rect: [0, 0, 0, 0, 1, 1] }], extra = null) {
     const s = this.s, Lx = s.nelx / s.nely, Lz = s.nelz / s.nely;
     const tgt = cam.target || [Lx / 2, 0.45, Lz / 2];
     const eye = [tgt[0] + cam.dist * Math.cos(cam.el) * Math.sin(cam.az), tgt[1] + cam.dist * Math.sin(cam.el), tgt[2] + cam.dist * Math.cos(cam.el) * Math.cos(cam.az)];
@@ -153,52 +154,66 @@ export class VolumeRendererFast {
     const t = Math.tan((cam.fov || 30) * Math.PI / 360);
     const light = nrm([-0.45, 1.0, 0.65]);
     const sigma = cam.sigma ?? 12, power = cam.power ?? 8;
-    const f = new Float32Array(128);
+    const f = new Float32Array(144);
     f.set([...eye, Lx], 0); f.set([...fw, Lz], 4); f.set([...rt, t * this.W / this.H], 8); f.set([...up, t], 12);
     f.set([...light, 1 / s.nely], 16);
-    const hx = load.w * Lx / 2, hz = load.wz !== undefined ? load.wz * Lz / 2 : hx;
-    f.set([load.cx * Lx, load.cy, load.cz * Lz, hx], 20);
+    const showArrows = !!(load && load.arrows !== false && load.mode !== 'ribbon');
+    const hx = showArrows ? load.w * Lx / 2 : 0;
+    const hz = showArrows ? (load.wz !== undefined ? load.wz * Lz / 2 : hx) : 0;
+    if (showArrows) f.set([load.cx * Lx, load.cy, load.cz * Lz, hx], 20);
     f.set([this.W, this.H, sigma, power], 24);
-    const sup = supports.slice(0, 4);
+    const sup = supports.slice(0, 6);
     const na = hh => Math.max(3, Math.min(5, Math.round(2 * hh / 0.3) + 1)); // arrows per axis
     f.set([hz, na(hz), sup.length, na(hx)], 28);
     const pad = 0.006;
     sup.forEach((sp, k) => {
       const [x0, y0, z0, x1, y1, z1] = sp.rect;
       f.set([x0 * Lx - pad, y0 - pad, z0 * Lz - pad, 0], 32 + 4 * k);
-      f.set([x1 * Lx + pad, y1 + pad, z1 * Lz + pad, 0], 48 + 4 * k);
+      f.set([x1 * Lx + pad, y1 + pad, z1 * Lz + pad, 0], 56 + 4 * k);
     });
     // Empty-brick thresholds on the brick value m = ceil(255 * max). Half a level of margin covers filter rounding.
     //  primary: the marcher ignores a sample when sigma(phi) * dt <= 1e-4 (dt = 0.3 cells), i.e. phi <= (1e-4 / (0.3 A))^(1/p)
     //  shadow: 400 steps of 1.5 cells through phi <= phiS add at most 0.002 of optical depth
     const thr = x => Math.floor(255 * x - 0.5);
-    f.set([thr((1e-4 / (0.3 * sigma)) ** (1 / power)), thr((0.002 / (600 * sigma)) ** (1 / power)), this.brick || 1e9, 0], 64);
-    // bounding box of the load arrows (cone radius 0.022, height 0.2 above the load point)
-    const ax = Math.max(hx, 0.02) + 0.024, az = Math.max(hz, 0.02) + 0.024;
-    f.set([load.cx * Lx - ax, load.cy - 0.002, load.cz * Lz - az, 0], 68);
-    f.set([load.cx * Lx + ax, load.cy + 0.202, load.cz * Lz + az, 0], 72);
-    f.set([...this.bd, 0], 76);
+    f.set([thr((1e-4 / (0.3 * sigma)) ** (1 / power)), thr((0.002 / (600 * sigma)) ** (1 / power)), this.brick || 1e9, 0], 80);
+    // bounding box of the load arrows (cone radius 0.022, height 0.2 above the load point); alo.w > 0.5 enables arrows
+    if (showArrows) {
+      const ax = Math.max(hx, 0.02) + 0.024, az = Math.max(hz, 0.02) + 0.024;
+      f.set([load.cx * Lx - ax, load.cy - 0.002, load.cz * Lz - az, 1], 84);
+      f.set([load.cx * Lx + ax, load.cy + 0.202, load.cz * Lz + az, 0], 88);
+    } else {
+      f.set([0, 0, 0, 0], 84);
+      f.set([0, 0, 0, 0], 88);
+    }
+    f.set([...this.bd, 0], 92);
     if (this.look === 'studio') {
       const F = this.F, m = F.mat, L3 = nrm(F.light), v3 = x => typeof x === 'number' ? [x, x, x] : x;
       f.set([...L3, 1 / s.nely], 16);
       // the primary ray ignores a sample when its optical depth over one step is <= 1e-4
-      f[64] = thr((1e-4 / (F.step * sigma)) ** (1 / power));
+      f[80] = thr((1e-4 / (F.step * sigma)) ** (1 / power));
       const key = F.keyColor.map(v => v * F.key), sky = v3(F.sky), hor = v3(F.horizon), floor = v3(F.floor);
-      f.set([...key, F.softness], 80);
-      f.set([...sky, F.aoRange], 84);
-      f.set([...hor, F.groundY], 88);
-      f.set([...floor, F.pool], 92);
-      f.set([...v3(m.albedo), m.rough], 96);
-      f.set([...v3(m.f0), m.metal], 100);
-      f.set([cam.exposure ?? F.exposure, F.vignette, F.contrast, F.saturation], 104);
-      f.set([F.far, F.bias, F.groundAoRange, F.rim], 108);
-      f.set([F.normalLod, 0, 0, 0], 116);
+      f.set([...key, F.softness], 96);
+      f.set([...sky, F.aoRange], 100);
+      f.set([...hor, F.groundY], 104);
+      f.set([...floor, F.pool], 108);
+      f.set([...v3(m.albedo), m.rough], 112);
+      f.set([...v3(m.f0), m.metal], 116);
+      f.set([cam.exposure ?? F.exposure, F.vignette, F.contrast, F.saturation], 120);
+      f.set([F.far, F.bias, F.groundAoRange, F.rim], 124);
+      f.set([F.normalLod, 0, 0, 0], 132);
       // radiance of the unshadowed floor: albedo * (key * cos + sky light from above)
-      f.set([...floor.map((a, i) => a * (key[i] * L3[1] + 0.5 * (sky[i] + hor[i]))), F.bounce], 112);
+      f.set([...floor.map((a, i) => a * (key[i] * L3[1] + 0.5 * (sky[i] + hor[i]))), F.bounce], 128);
       if (this.occ && this._occKey !== `${sigma}|${power}`) { // the pyramid stores exp(-sigma phi^power) products
         this._occKey = `${sigma}|${power}`; this._occDirty = true;
         this.device.queue.writeBuffer(this.OU, 0, new Float32Array([sigma, power, 0, 0]));
       }
+    }
+    const cb = extra?.clearBox;
+    if (cb && cb.enabled !== false) {
+      const lo = cb.min || [cb.cx - cb.sx / 2, cb.cy - cb.sy / 2, cb.cz - cb.sz / 2];
+      const hi = cb.max || [cb.cx + cb.sx / 2, cb.cy + cb.sy / 2, cb.cz + cb.sz / 2];
+      f.set([lo[0], lo[1], lo[2], 1], 136);
+      f.set([hi[0], hi[1], hi[2], cb.highlight ? 1 : 0], 140);
     }
     this.device.queue.writeBuffer(this.U, 0, f);
   }
@@ -583,7 +598,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   return `
 const NE: f32 = 2.0;
 struct Uni { eye: vec4f, fw: vec4f, rt: vec4f, up: vec4f, light: vec4f, load: vec4f, img: vec4f, load2: vec4f,
-  slo: array<vec4f, 4>, shi: array<vec4f, 4>,
+  slo: array<vec4f, 6>, shi: array<vec4f, 6>,
   skip: vec4f, // x: primary empty threshold on the brick value, y: shadow threshold, z: brick edge in cells
   alo: vec4f, ahi: vec4f, // bounding box of the load arrows
   bd: vec4f }; // brick grid size
@@ -648,7 +663,7 @@ fn render(pix: vec2u) -> vec3f {
   // arrows: sphere trace, only for rays that reach the arrows' bounding box
   var tA = 1e9;
   let ab = boxHit(o, d, U.alo.xyz, U.ahi.xyz);
-  if (ab.y >= ab.x) { var t = 0.0;
+  if (U.alo.w > 0.5 && ab.y >= ab.x) { var t = 0.0;
     for (var k = 0; k < 160; k++) { let dd = sdArrows(o + t * d); if (dd < 0.0005) { tA = t; break; } t += dd; if (t > 50.0) { break; } } }
   // supports (clamped regions), drawn as hatched violet slabs
   var tW = 1e9;
@@ -879,9 +894,14 @@ function studioCode(stage, F) {
   const cones = CONES[F.ao];
   if (F.ao && !cones) throw new Error('studio.ao must be 0, 1, 3, 4 or 6');
   const fl = x => Number.isInteger(x) ? x.toFixed(1) : String(x);
-  // composite the supports / arrows that lie before the next volume sample at tc
+  // composite the supports / arrows / clearance box that lie before the next volume sample at tc
   const surf = tc => `{
     let tc = ${tc};
+    if (!c0Done && tC0 < 1e8 && tC0 <= min(tc, min(tW, tA))) {
+      c0Done = true;
+      let cb = shadeClearBox(o + tC0 * d, tC0, pixA, false);
+      cFlat += Tr * cb.a * cb.rgb; Tr *= 1.0 - cb.a;
+    }
     if (!wallDone && tW < 1e8 && tW <= min(tc, tA)) {
       wallDone = true;
       let pw = o + tW * d;
@@ -893,12 +913,22 @@ function studioCode(stage, F) {
       let aw = mix(0.5, 0.9, hatch);
       cFlat += Tr * aw * wc; Tr *= 1.0 - aw;
     }
+    if (!c0Done && tC0 < 1e8 && tC0 <= min(tc, tA)) {
+      c0Done = true;
+      let cb = shadeClearBox(o + tC0 * d, tC0, pixA, false);
+      cFlat += Tr * cb.a * cb.rgb; Tr *= 1.0 - cb.a;
+    }
     if (!arrowDone && tA < 1e8 && tA <= tc) {
       arrowDone = true;
       let pa = o + tA * d;
       let la = shade(arrowNormal(pa), 1.0, -d, pa.y, vec3f(0.80, 0.10, 0.08), vec3f(0.04), 0.4, 0.0);
       cFlat += Tr * aA * (la.amb + la.dir + la.env);
       Tr *= 1.0 - aA;
+    }
+    if (!c1Done && tC1 < 1e8 && tC1 <= tc) {
+      c1Done = true;
+      let cb = shadeClearBox(o + tC1 * d, tC1, pixA, true);
+      cFlat += Tr * cb.a * cb.rgb; Tr *= 1.0 - cb.a;
     }
   }`;
   const advance = `if (tM.x <= tM.y && tM.x <= tM.z) { cell.x += stp.x; tM.x += tDel.x; }
@@ -925,7 +955,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 const PI: f32 = 3.14159265;
 const DT: f32 = ${fl(F.step)}; // ray step in cells
 struct Uni { eye: vec4f, fw: vec4f, rt: vec4f, up: vec4f, light: vec4f, load: vec4f, img: vec4f, load2: vec4f,
-  slo: array<vec4f, 4>, shi: array<vec4f, 4>,
+  slo: array<vec4f, 6>, shi: array<vec4f, 6>,
   skip: vec4f, // x: primary empty threshold on the brick value, z: brick edge in cells
   alo: vec4f, ahi: vec4f, // bounding box of the load arrows
   bd: vec4f,   // brick grid size
@@ -938,7 +968,9 @@ struct Uni { eye: vec4f, fw: vec4f, rt: vec4f, up: vec4f, light: vec4f, load: ve
   post: vec4f, // exposure, vignette, contrast, saturation
   misc: vec4f, // x: brightness of the far floor, y: start offset of the cones (cells), z: range of the floor occlusion, w: rim light
   c0: vec4f,   // rgb: radiance of the unshadowed floor, w: fraction of it that lights the part from below
-  nrm: vec4f }; // x: level of NT for the smooth normals
+  nrm: vec4f,  // x: level of NT for the smooth normals
+  cblo: vec4f, // xyz: clearance box min, w: enabled
+  cbhi: vec4f }; // xyz: clearance box max, w: highlight
 @group(0) @binding(0) var<uniform> U: Uni;
 @group(0) @binding(1) var T: texture_3d<f32>;
 @group(0) @binding(2) var SM: sampler;
@@ -965,6 +997,22 @@ fn boxHit(o: vec3f, d: vec3f, lo: vec3f, hi: vec3f) -> vec2f {
   let a = (lo - o) * inv; let b = (hi - o) * inv;
   let tmin = min(a, b); let tmax = max(a, b);
   return vec2f(max(max(tmin.x, tmin.y), max(tmin.z, 0.0)), min(min(tmax.x, tmax.y), tmax.z));
+}
+fn shadeClearBox(p: vec3f, t: f32, pixA: f32, back: bool) -> vec4f {
+  let df = min(abs(p - U.cblo.xyz), abs(U.cbhi.xyz - p));
+  let edgeDist = min(max(df.x, df.y), min(max(df.y, df.z), max(df.z, df.x)));
+  let hl = U.cbhi.w;
+  let ew = max(0.0045, t * pixA * mix(1.8, 2.5, hl));
+  let edge = 1.0 - smoothstep(0.45 * ew, 1.45 * ew, edgeDist);
+  let wireCol = mix(vec3f(0.92, 0.34, 0.06), vec3f(1.25, 0.55, 0.12), hl);
+  let fillCol = vec3f(0.95, 0.52, 0.22);
+  if (back) {
+    return vec4f(wireCol, edge * mix(0.38, 0.58, hl));
+  }
+  let fillA = mix(0.07, 0.14, hl);
+  let a = clamp(fillA + edge * (mix(0.86, 0.96, hl) - fillA), 0.0, 1.0);
+  let col = mix(fillCol, wireCol, edge);
+  return vec4f(col, a);
 }
 fn brickAt(c: vec3i, bd: vec3i) -> f32 { return f32(BR[u32((c.z * bd.y + c.y) * bd.x + c.x)] & 255u); }
 ${SDF}
@@ -1110,7 +1158,7 @@ fn render(pix: vec2u) -> vec3f {
   // (a ray that passes within a pixel of an arrow covers it partly: antialiased edges)
   var tA = 1e9; var aA = 0.0;
   let ab = boxHit(o, d, U.alo.xyz, U.ahi.xyz);
-  if (ab.y >= ab.x) { var t = max(ab.x - 0.01, 0.0); var best = 1e9; var tb = 0.0;
+  if (U.alo.w > 0.5 && ab.y >= ab.x) { var t = max(ab.x - 0.01, 0.0); var best = 1e9; var tb = 0.0;
     for (var k = 0; k < 160; k++) {
       let dd = sdArrows(o + t * d);
       if (dd < 0.0005) { tA = t; aA = 1.0; break; }
@@ -1124,6 +1172,12 @@ fn render(pix: vec2u) -> vec3f {
     let sh = boxHit(o, d, U.slo[k].xyz, U.shi[k].xyz);
     if (sh.y > sh.x && sh.x < tW) { tW = sh.x; }
   }
+  // clearance box (prescribed void envelope)
+  var tC0 = 1e9; var tC1 = 1e9;
+  if (U.cblo.w > 0.5) {
+    let ch = boxHit(o, d, U.cblo.xyz, U.cbhi.xyz);
+    if (ch.y > ch.x) { tC0 = ch.x; tC1 = ch.y; }
+  }
   let bh = boxHit(o, d, vec3f(0.0), ext);
   let h = U.light.w;
   let dt = DT * h;
@@ -1131,7 +1185,7 @@ fn render(pix: vec2u) -> vec3f {
   // light collected along the ray, split by what scales it later: sky (occlusion), key (shadow), reflections, unlit
   var cAmb = vec3f(0.0); var cDir = vec3f(0.0); var cEnv = vec3f(0.0); var cFlat = vec3f(0.0);
   var gAcc = vec3f(0.0); var tAcc = 0.0; var wAcc = 0.0; // opacity-weighted gradient and depth
-  var wallDone = false; var arrowDone = false;
+  var wallDone = false; var arrowDone = false; var c0Done = false; var c1Done = false;
   let t0 = bh.x${F.jitter ? ' + fract(52.9829189 * fract(dot(vec2f(pix), vec2f(0.06711056, 0.00583715)))) * dt' : ''};
   let tEnd = select(bh.x, bh.y, bh.y > bh.x);
   var nS = 0;
