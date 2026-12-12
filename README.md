@@ -18,7 +18,11 @@ structure re-forms while you watch. Everything runs on the GPU through WebGPU.
 - **Speed:**
   - A run starts on a half-resolution grid, and the optimizer returns to it while you drag.
   - On the full grid, calm updates touch only the region around the material.
-- **Honest display:** every frame shows the optimizer's current design, without smoothing or cleanup.
+- **Rendering:** the phase field is ray-marched directly as a volume, with no mesh extraction.
+  - Each cell's opacity grows with its phase value.
+  - Empty bricks are skipped.
+  - Soft shadows and ambient occlusion are cone-traced through a mip pyramid of the volume's transmittance.
+  - The material is shaded with a GGX model, lit on a floor, and tone-mapped with AgX.
 
 The 3D page describes the details, and [cpp/README.md](cpp/README.md) documents the library.
 
