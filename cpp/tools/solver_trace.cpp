@@ -199,6 +199,7 @@ int main(int argc, char** argv) {
     double wallS = 1e30;  // wall time of the session (minimum over the runs): close to the GPU time when the GPU was busy throughout
     std::unique_ptr<topopt::Solver> solver;
     app::FootbridgeState fb;
+    topopt::Load currentLoad = sc->load;
     for (int run = 0; run < a.runs; run++) {
       solver.reset();
       solver = std::make_unique<topopt::Solver>(gpu.device, grid, params);
@@ -213,7 +214,10 @@ int main(int argc, char** argv) {
         if (a.script) script->at(0, fb.cfg.points, fb.cfg.clearBox);
         fb.rebuild(grid.ny);
         solver->setPrimitives(fb.prims, {.ribbonLoad = true, .totalF = fb.cfg.totalF});
-      } else solver->setLoad(sc->load);
+      } else {
+        currentLoad = sc->load;
+        solver->setLoad(currentLoad);
+      }
       solver->init();
       app::runUntilReady(gpu, *solver);
       struct Pending { int u; size_t slot; bool coarse; double Cref, cells; };  // a submitted step and the grid that ran it
@@ -234,9 +238,8 @@ int main(int argc, char** argv) {
             solver->setPrimitives(fb.prims, {.ribbonLoad = true, .totalF = fb.cfg.totalF});
           }
         } else if (a.dragFrom >= 0 && tu + a.k > a.dragFrom && tu <= a.dragTo + a.k - 1) {
-          topopt::Load ld = sc->load;
-          ld.cy = mixd(sc->load.cy, a.dragCy, a.dragTo > a.dragFrom ? clamp01(double(tu - a.dragFrom) / (a.dragTo - a.dragFrom)) : 1.0);
-          solver->setLoad(ld);
+          currentLoad.cy = mixd(sc->load.cy, a.dragCy, a.dragTo > a.dragFrom ? clamp01(double(tu - a.dragFrom) / (a.dragTo - a.dragFrom)) : 1.0);
+          solver->setLoad(currentLoad);
         }
         const size_t w = size_t(u) % ring.size();
         Flight& fl = ring[w];
@@ -365,7 +368,7 @@ int main(int argc, char** argv) {
       wgpu::Texture target = gpu.device.CreateTexture(&td);
       wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
       solver->encodeShow(enc);
-      renderer.setView(sc->cam, sc->load, sc->supports, sc->footbridge ? fb.viewExtras(false) : topopt::ViewExtras{});
+      renderer.setView(sc->cam, currentLoad, sc->supports, sc->footbridge ? fb.viewExtras(false) : topopt::ViewExtras{});
       renderer.encodeTo(enc, target.CreateView(), wgpu::TextureFormat::RGBA8Unorm);
       wgpu::CommandBuffer cb = enc.Finish();
       gpu.device.GetQueue().Submit(1, &cb);
