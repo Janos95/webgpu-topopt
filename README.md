@@ -1,6 +1,6 @@
 # Phase-field topology optimization on WebGPU — 2D prototype
 
-**Live demo:** https://janosmeny.com/webgpu-topopt/ — 2048×1024 elements (4.2M DOF), left edge clamped,
+**Live demo:** https://janosmeny.com/realtime-topopt/ — 2048×1024 elements (4.2M DOF), left edge clamped,
 drag the load segment and the structure re-routes in real time (needs WebGPU; `?ny=512` for a smaller grid).
 
 How a frame works (`SingleLevel` in `src/multilevel.js`): 2 design updates on the single 2048×1024 grid, each with

@@ -263,7 +263,7 @@ reports how much of the grid is active.
 ```cmake
 find_package(Dawn CONFIG REQUIRED)                 # or however your project gets WebGPU
 set(TOPOPT_WEBGPU_TARGET dawn::webgpu_dawn)
-add_subdirectory(third_party/webgpu-topopt/cpp)    # or FetchContent with SOURCE_SUBDIR cpp
+add_subdirectory(third_party/realtime-topopt/cpp)    # or FetchContent with SOURCE_SUBDIR cpp
 target_link_libraries(app PRIVATE topopt::topopt)
 ```
 
