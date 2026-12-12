@@ -219,7 +219,7 @@ struct Readback {
 // options of the op builders below
 struct MatOpts { bool f16X = false; wgpu::Buffer zTmpOut; double omega0 = 0; bool sparse = false; };
 struct JacOpts { wgpu::Buffer xc; bool doDotRZ = false; int sRZ = -1, sRR = -1; bool sparse = false, noReduce = false; };
-struct VcOpts { bool doDotRZ = false; int sRZ = -1, sRR = -1; bool skipL0Jac0 = false; };
+struct VcOpts { bool doDotRZ = false; int sRZ = -1, sRR = -1; bool skipL0Jac0 = false; wgpu::Buffer firstSweep; };
 struct CgMeta { uint32_t sPrevOpen = 0, sPrevRZ = 0, sPR = 0; };
 using Flags = std::vector<std::pair<const char*, std::string>>;
 const char* b01(bool v) { return v ? "1" : "0"; }
@@ -239,7 +239,7 @@ struct Solver::Impl {
 
   // buffers
   uint64_t allocated = 0;
-  wgpu::Buffer vBufs[2], r, z, zTmp, pBufs[2], f, loadU, padU, padMoveU, padSave, E, K0, Ltri;
+  wgpu::Buffer vBufs[2], r, z, pBufs[2], f, loadU, padU, padMoveU, padSave, E, K0, Ltri;
   wgpu::Buffer phi, AE, dX, dY, phiR, PART, PART_BIG, indBuf, indTable, indAlways, S;
   uint64_t padSaveCap = 0;
   int vIdx = 0;
@@ -603,7 +603,6 @@ struct Solver::Impl {
     r = buf(lv0.nVec * Fb);
     const uint64_t kWords = K() ? lv0.nVecP : lv0.nVec;
     z = buf(kWords * Fb);
-    zTmp = buf(kWords * Fb);
     for (auto& p : pBufs) p = buf(kWords * Fb);
     f = buf(16);
     loadU = uniform(48);
@@ -640,9 +639,12 @@ struct Solver::Impl {
     // design: phi always stays f32 (the renderer reads it; the line search needs exact values)
     phi = buf(N * Fb);
     AE = buf(lv0.neP * Fb);
-    dX = buf(lv0.neP * Fb);
+    // The state step is finished before the gradient. The final blur writes dY,
+    // so the subsequent relaxation can overwrite dX. Keep z separate: cgxpby
+    // includes padded columns in p.r and relies on zero direction padding.
+    dX = r;
     dY = buf(lv0.neP * Fb);
-    phiR = buf(N * Fb);
+    phiR = r;
     // reductions, indirect dispatch and scalar slots
     PART = buf(MAX_PARTS * 32);
     const uint32_t bzd = std::min(lv0.bz, 16u);
@@ -1354,7 +1356,7 @@ struct Solver::Impl {
 
   // Symmetric V-cycle out = M^-1 rhs: pre-smoothing from zero (level 0: one block-Jacobi sweep, coarse levels: two
   // Chebyshev sweeps), fused residual + restriction, exact solve on the coarsest level, prolongation fused into the
-  // first post-smoothing sweep. skipL0Jac0: the residual kernel already wrote the first sweep on level 0 into zTmp.
+  // first post-smoothing sweep. skipL0Jac0: the residual kernel already wrote the first sweep on level 0 into firstSweep.
   void vcycleOps(Ops& out, const wgpu::Buffer& rhs, const wgpu::Buffer& dst, const VcOpts& v) { vcycleFrom(out, 0, rhs, dst, v); }
   // the same from level l down (level l > 0: the solution of its own right-hand side b, in the level's buffer)
   wgpu::Buffer vcycleFrom(Ops& out, uint32_t l, const wgpu::Buffer& b, const wgpu::Buffer& dst, const VcOpts& v) {
@@ -1367,7 +1369,7 @@ struct Solver::Impl {
     const int deg = l == 0 ? CHEB_DEG0 : CHEB_DEGC;
     const double* preW = deg == 1 ? &w1 : preW2;
     const double* postW = deg == 1 ? &w1 : postW2;
-    const wgpu::Buffer bufs[2] = {l == 0 ? dst : lv.xA, l == 0 ? zTmp : lv.xB};
+    const wgpu::Buffer bufs[2] = {l == 0 ? dst : lv.xA, l == 0 ? v.firstSweep : lv.xB};
     const wgpu::Buffer nb = levels[l + 1].b;
     int cur = 1;
     if (!(l == 0 && v.skipL0Jac0)) out.push_back(opJac0(l, b, bufs[cur], preW[0]));
@@ -1499,7 +1501,7 @@ struct Solver::Impl {
   }
 
   // ---------------------------------------------------------------- initialization (tight solve for Cref)
-  MatOpts residJac0() { MatOpts m; m.zTmpOut = zTmp; m.omega0 = w1; return m; }
+  MatOpts residJac0(const wgpu::Buffer& zTmp) { MatOpts m; m.zTmpOut = zTmp; m.omega0 = w1; return m; }
 
   void startInit() {
     if (!haveScene || !(haveLoad || useRibbonLoad)) throw std::logic_error("topopt::Solver: call setScene and setLoad (or setPrimitives with a ribbon load) before init");
@@ -1547,8 +1549,8 @@ struct Solver::Impl {
     const uint32_t base = SL_TIGHT;
     Ops init;
     commitScales(init, 8);  // start from the open scales
-    init.push_back(opMat(0, true, X, R, f, residJac0()));
-    vcycleOps(init, R, Z, {true, int(base) + 1, int(base) + 4, true});
+    init.push_back(opMat(0, true, X, R, f, residJac0(pBufs[1])));
+    vcycleOps(init, R, Z, {true, int(base) + 1, int(base) + 4, true, pBufs[1]});
     init.push_back(opNodalCopy(P, Z));
     commitScales(init, 1);  // the scale of p = the scale of z
     tightBatch.clear();
@@ -1560,7 +1562,7 @@ struct Solver::Impl {
       tightBatch.push_back(opNodalAxpyXpby(false, X, P, cur, pq, 1));
       tightBatch.push_back(vec("axpy", R, Q, levels[0].nVec, -1, int(cur), -1, int(pq)));
       commitScales(tightBatch, 6);
-      vcycleOps(tightBatch, R, Z, {true, int(nxt), int(base) + 4, false});
+      vcycleOps(tightBatch, R, Z, {true, int(nxt), int(base) + 4, false, pBufs[1]});
       tightBatch.push_back(opNodalAxpyXpby(true, P, Z, nxt, cur, 1));
       commitScales(tightBatch, 1);
     }
@@ -1816,6 +1818,9 @@ struct Solver::Impl {
     auto it = progs.find(key);
     if (it != progs.end()) return it->second;
     const wgpu::Buffer &vIn = vBufs[parity], &vOut = vBufs[1 - parity], &pIn = pBufs[parity], &pOut = pBufs[1 - parity];
+    // First sweep scratch dies in the final smoother before cgedot writes
+    // pOut. Subsequent cycles need pOut and can overwrite pIn.
+    const wgpu::Buffer& zTmp = pOut;
     // ops that the control kernels can switch off: their dispatch sizes go through the dispatch table (guarded
     // direct dispatches, or indirect ones with guardedDispatch off)
     std::vector<std::array<uint32_t, 4>> indEntries;
@@ -1864,8 +1869,8 @@ struct Solver::Impl {
     const bool sp = o.sparse;
     size_t modeCtrlAt = 0;
     if (!sp) {
-      pr.state.push_back(opMat(0, true, vIn, r, f, residJac0()));
-      vcycleOps(pr.state, r, z, {true, int(rz), int(rr), true});
+      pr.state.push_back(opMat(0, true, vIn, r, f, residJac0(zTmp)));
+      vcycleOps(pr.state, r, z, {true, int(rz), int(rr), true, zTmp});
       opCgEnergyDot(pr.state, pIn, pOut, rz, cg.sPrevRZ, cg.sPrevOpen, pq, cg.sPR);
       opVUpdateAEStats(pr.state, vIn, pOut, vOut, cg.sPR, pq, SL_STATS, rr, true, cg);
     } else {
@@ -1879,13 +1884,13 @@ struct Solver::Impl {
       st.emplace_back();
       for (const Op& op : hierarchyOps(true)) st.push_back(wrapInd(op, IND_HIER));
       const auto zeroPart = [&] { return wrapInd(opZero(PART_BIG, partBigEntries * 4), IND_SPARSE); };
-      MatOpts ms = residJac0();
+      MatOpts ms = residJac0(zTmp);
       ms.sparse = true;
-      st.push_back(wrapInd(opMat(0, true, vIn, r, f, residJac0()), IND_DENSE));
+      st.push_back(wrapInd(opMat(0, true, vIn, r, f, residJac0(zTmp)), IND_DENSE));
       st.push_back(wrapList(opMat(0, true, vIn, r, f, ms), IND_SPARSE, tNode));
       st.push_back(wrapInd(opResidRestrict(0, zTmp, r, c1.b), IND_DENSE));
       st.push_back(wrapInd(opZero(c1.b, c1.f16B ? c1.nVecP : c1.nVec), IND_SPARSE));
-      const VcOpts vo{true, int(rz), int(rr), true};
+      const VcOpts vo{true, int(rz), int(rr), true, zTmp};
       wgpu::Buffer xc;
       if (actMask.size() > 1) {
         // sparseCoarseMasks: the sparse state step is a solve on the active nodes with the others held. Its coarse
@@ -1976,8 +1981,8 @@ struct Solver::Impl {
     {
       auto stepInPlace = [&](uint32_t group) {
         Ops st2;
-        st2.push_back(opMat(0, true, vOut, r, f, residJac0()));
-        vcycleOps(st2, r, z, {true, int(rz), int(rr), true});
+        st2.push_back(opMat(0, true, vOut, r, f, residJac0(pIn)));
+        vcycleOps(st2, r, z, {true, int(rz), int(rr), true, pIn});
         opCgXpbyDot(st2, rz, cg.sPrevRZ, cg.sPrevOpen, cg.sPR, pOut);  // in place, so pOut is current whether or not this ran
         opEnergyDot(st2, pOut, int(pq));
         st2.push_back(opSoaAxpy(vOut, pOut, cg.sPR, pq));

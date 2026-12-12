@@ -246,8 +246,12 @@ reports how much of the grid is active.
   (`instance.ProcessEvents()` natively; the browser does it on the web) and calls `solver.update()`.
 - One thread: the thread that owns the device.
 - Grid sizes are multiples of 4 that halve down to a few cells (2n x n x n with n = 32 ... 256 is what the page
-  offers); regions need nx to be a multiple of 16. Solver buffers: about 45 MiB at 128x64x64, 340 MiB at 256x128x128,
-  2.6 GiB at 512x256x256 (3.6 GiB with f32 work vectors, as the footbridge uses); the device needs the adapter's
+  offers); regions need nx to be a multiple of 16. With the demo settings, including the half grid,
+  solver buffers on the cantilever take about 45 MiB at 128x64x64, 331 MiB at 256x128x128 and 2.49 GiB at
+  512x256x256. The footbridge uses f32 work vectors and takes 61 MiB, 452 MiB and 3.39 GiB respectively.
+  The first fine smoothing sweep uses the next search direction's storage until the direction is formed.
+  Further state steps in the same update reuse the previous direction's storage. The design step uses the
+  residual buffer first for alternate blur passes and then for the relaxed design. The device needs the adapter's
   `maxBufferSize` / `maxStorageBufferBindingSize` limits for the large grids.
 - `nu`, `e0` and `f16Krylov` are fixed when the solver is constructed; the other parameters can change between
   updates (`setParams`).
