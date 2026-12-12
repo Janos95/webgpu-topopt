@@ -11,7 +11,7 @@ structure re-forms while you watch. Everything runs on the GPU through WebGPU.
 
 ## How it works
 
-- **Model:** a phase field after Penzler, Rumpf and Wirth: compliance plus material cost plus a Modica–Mortola
+- **Model:** a phase field: compliance plus material cost plus a Modica–Mortola
   perimeter, with linear elasticity on a regular grid of Q1 elements.
 - **One update:** one multigrid-preconditioned CG step for the displacement, then a majorize–minimize design step on
   an upper bound of the compliance that needs no extra solve. It runs entirely on the GPU, with no readbacks.
