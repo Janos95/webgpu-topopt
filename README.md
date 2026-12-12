@@ -26,6 +26,9 @@ structure re-forms while you watch. Everything runs on the GPU through WebGPU.
 
 The 3D page describes the details, and [cpp/README.md](cpp/README.md) documents the library.
 
+For a good reference on phase-field compliance optimization, see P. Penzler, M. Rumpf and B. Wirth, *A phase-field
+model for compliance shape optimization in nonlinear elasticity*, ESAIM: COCV 18 (2012).
+
 ## Layout
 
 | Path | What |
