@@ -4,21 +4,33 @@
 //
 //   topopt_record [--n 256] [--size 1920x1080] [--frames 950] [--timing-runs 2] [--out footbridge.mp4]
 //                 [--ffmpeg PATH] [--label TEXT] [--per-update-only] [--stills] [--frame-hashes FILE]
-//                 [--sparse 0|1] [--coarse-start N] [--gate G]     solver options (default: the plain solver)
-//                 [--coarse-view linear|blocks]    what a coarse start shows: its design interpolated to the display
-//                                                  grid (default, as on the page) or every coarse cell as eight cells
+//                 [--budget MS] [--k K]            the page's ?budget= (GPU ms per frame, default 14) and ?k= (a fixed
+//                                                  number of updates per frame instead of the policy)
+//                 [--sparse 0|1] [--coarse-start N] [--coarse-on-move N] [--gate G] [--coarse-view linear|blocks]
+//                                                  the demos' solver options, as on the page (default: the page's)
 //
-// Every recorded frame is one frame of the interactive loop: controls (if they moved), one optimizer update, and
-// the studio render at full resolution, timed with GPU timestamp queries (start, after controls, after the update,
-// after the render); the readback of the frame for the video is not counted. --timing-runs R first runs the same
-// session R times without readback; each frame is then held for max(1/60 s, minimum GPU time over all runs), with
-// no cuts or speed-ups. The solver is deterministic, so every run does the same work.
+// The recorder plays like the page. The solver has the footbridge scene's demo parameters (apps/common/scenes.h), and
+// every recorded frame is one frame of the page's loop: the controls (if they moved), as many optimizer updates as
+// the page's policy allows (apps/common/schedule.h: a budget of GPU time per frame over the measured cost of an
+// update, separately for the full and for the half-resolution grid), and the studio render at full resolution. A
+// frame is timed with GPU timestamp queries (start, after the controls, after the updates, after the render); the
+// readback of the frame for the video is not counted.
+// The first run of the session applies the policy to its own measurements (which reach it two frames late, as the
+// page's do) and so fixes the number of updates of every frame. --timing-runs R runs that many sessions without
+// readback before the recording; all runs after the first repeat the first one's updates per frame, so they do the
+// same work (the solver is deterministic), and each frame is held for max(1/60 s, its minimum GPU time over all
+// runs), with no cuts or speed-ups. The GPU has to be as busy as under the page for these times to mean the same:
+// a recorder that waits for every frame's pixels lets the GPU clock down, so pin its clocks while recording
+// (nvidia-smi -lgc / -lmc) or use --timing-runs, whose runs keep it busy.
+// --frame-hashes needs --k: the policy depends on this GPU's timings, a fixed count does not.
 // Outputs: <out> (H.264, with the label burnt in by ffmpeg's ass filter), <out>.perupdate.mkv (one video frame per
-// update, for frame-by-frame comparisons), <out>.json (per-frame timings and objective), and with --stills eight
-// PNG stills next to it.
+// frame of the loop, for frame-by-frame comparisons), <out>.json (per-frame timings, updates and objective), and
+// with --stills eight PNG stills next to it.
 #include "common/footbridge.h"
 #include "common/native.h"
 #include "common/overlay.h"
+#include "common/scenes.h"
+#include "common/schedule.h"
 #include "topopt/topopt.h"
 
 #include <algorithm>
@@ -28,6 +40,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -40,9 +53,8 @@ struct Args {
   uint32_t n = 256, W = 1920, H = 1080;
   int frames = 950, timingRuns = 0;
   std::string out = "footbridge.mp4", ffmpeg = "ffmpeg", label;
-  bool perUpdateOnly = false, stills = false, sparse = false, coarseLinear = true;
-  int coarseStart = 0;
-  double gate = -1;
+  bool perUpdateOnly = false, stills = false;
+  double budget = 14, k = -1;
   std::string frameHashes;  // write a fingerprint of every composited frame here instead of encoding a video
 };
 
@@ -142,7 +154,7 @@ struct Choreography {
   }
 };
 
-struct FrameTiming { double ms = 0, ctrlMs = 0, stepMs = 0, renderMs = 0; };
+struct FrameTiming { double ms = 0, ctrlMs = 0, stepMs = 0, renderMs = 0; uint32_t k = 0; int grid = 0; };
 
 }  // namespace
 
@@ -160,14 +172,18 @@ int main(int argc, char** argv) {
     else if (k == "--label") a.label = next();
     else if (k == "--per-update-only") a.perUpdateOnly = true;
     else if (k == "--stills") a.stills = true;
-    else if (k == "--sparse") a.sparse = std::atoi(next()) != 0;
-    else if (k == "--coarse-start") a.coarseStart = std::atoi(next());
-    else if (k == "--coarse-view") a.coarseLinear = std::string(next()) != "blocks";
-    else if (k == "--gate") a.gate = std::atof(next());
+    else if (k == "--budget") a.budget = std::atof(next());
+    else if (k == "--k") a.k = std::max(0.1, std::min(16.0, std::atof(next())));
+    else if (k == "--sparse") app::demoOptions().sparse = std::atoi(next()) != 0;
+    else if (k == "--coarse-start") { app::demoOptions().coarseStart = std::atoi(next()); app::demoOptions().coarseStart2 = std::min(app::demoOptions().coarseStart2, app::demoOptions().coarseStart); }
+    else if (k == "--coarse-on-move") app::demoOptions().coarseOnMove = std::atoi(next());
+    else if (k == "--coarse-view") app::demoOptions().coarseShowLinear = std::string(next()) != "blocks";
+    else if (k == "--gate") app::demoOptions().gateEnergy = std::atof(next());
     else if (k == "--frame-hashes") a.frameHashes = next();
-    else { std::fprintf(stderr, "usage: topopt_record [--n N] [--size WxH] [--frames F] [--timing-runs R] [--out FILE.mp4] [--ffmpeg PATH] [--label TEXT] [--per-update-only] [--stills] [--frame-hashes FILE] [--sparse 0|1] [--coarse-start N] [--gate G] [--coarse-view linear|blocks]\n"); return 2; }
+    else { std::fprintf(stderr, "usage: topopt_record [--n N] [--size WxH] [--frames F] [--timing-runs R] [--out FILE.mp4] [--ffmpeg PATH] [--label TEXT] [--per-update-only] [--stills] [--frame-hashes FILE] [--budget MS] [--k K] [--sparse 0|1] [--coarse-start N] [--coarse-on-move N] [--gate G] [--coarse-view linear|blocks]\n"); return 2; }
   }
   try {
+    if (!a.frameHashes.empty() && a.k <= 0) throw std::runtime_error("--frame-hashes needs --k (a fixed number of updates per frame): the page's policy depends on this GPU's timings");
     const topopt::Grid grid{2 * a.n, a.n, a.n};
     const uint32_t W = a.W, H = a.H;
     const int FPS = 60;
@@ -177,12 +193,11 @@ int main(int argc, char** argv) {
     app::Gpu gpu = app::createGpu({.verbose = true});
     if (!gpu.timestamps) throw std::runtime_error("this device has no timestamp queries");
 
-    // the footbridge uses f32 work vectors in the state solver (thin loaded plates stall the f16 iteration)
-    topopt::SolverParams params;
-    params.volPenalty = cfg.volPenalty; params.gamma = cfg.gamma; params.f16Krylov = false;
-    params.sparse = a.sparse; params.coarseStart = a.coarseStart; params.coarseShowLinear = a.coarseLinear;
-    if (a.gate > 0) params.gateEnergy = a.gate;
-    topopt::Solver solver(gpu.device, grid, params);
+    // the page's solver for the footbridge scene (f32 work vectors in the state solver: thin loaded plates stall the
+    // f16 iteration)
+    const app::Scene* scene = app::findScene("footbridge");
+    if (!scene) throw std::logic_error("no footbridge scene");
+    topopt::Solver solver(gpu.device, grid, app::solverParams(*scene));
     solver.setScene(cfg.supports);
     auto primsFor = [&](const FrameState& st) {
       app::FootbridgeConfig c = cfg;
@@ -199,7 +214,7 @@ int main(int argc, char** argv) {
     const wgpu::Texture target = gpu.device.CreateTexture(&td);
     const wgpu::TextureView targetView = target.CreateView();
 
-    // four timestamps per frame: start, after the controls, after the update, after the render
+    // four timestamps per frame: start, after the controls, after the updates, after the render
     wgpu::QuerySetDescriptor qd;
     qd.type = wgpu::QueryType::Timestamp; qd.count = 4;
     const wgpu::QuerySet qs = gpu.device.CreateQuerySet(&qd);
@@ -215,7 +230,10 @@ int main(int argc, char** argv) {
       enc.BeginComputePass(&d).End();
     };
 
-    // one run of the session; perFrame(f, state, built, timing) is called after each frame's submit
+    // One run of the session; perFrame(f, state, built, timing) is called after each frame's submit. The first run
+    // lets the page's policy decide every frame's number of updates and notes them in `schedule`; later runs repeat
+    // them.
+    std::vector<uint32_t> schedule;
     auto run = [&](const std::function<void(int, const FrameState&, const app::FootbridgePrimitives&, const FrameTiming&)>& perFrame) {
       const auto t0 = std::chrono::steady_clock::now();
       solver.setPrimitives(primsFor(ch.at(0)).prims, {.ribbonLoad = true, .totalF = cfg.totalF});
@@ -223,9 +241,21 @@ int main(int argc, char** argv) {
       app::runUntilReady(gpu, solver);
       std::fprintf(stderr, "initialized %ux%ux%u at %ux%u in %.2f s\n", grid.nx, grid.ny, grid.nz, W, H,
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+      const bool live = schedule.empty();
+      app::UpdateScheduler sched;
+      sched.setTarget(a.budget);
+      sched.setManual(a.k);
+      struct Measured { double ms; uint32_t k; int grid; };
+      std::deque<Measured> arriving;  // a frame's GPU time reaches the policy two frames later, as on the page
+      double tNow = 0, winT0 = 0;     // the session's clock: every frame takes max(1/60 s, its GPU time)
+      int winFrames = 0;
+      if (live) schedule.assign(size_t(a.frames), 0);
       for (int f = 0; f < a.frames; f++) {
         const FrameState st = ch.at(f);
         const app::FootbridgePrimitives built = primsFor(st);
+        if (live && arriving.size() >= 2) { sched.measured(arriving.front().ms, arriving.front().k, arriving.front().grid); arriving.pop_front(); }
+        const bool coarseNow = solver.onCoarseGrid();
+        uint32_t kUsed = live ? sched.beginFrame(coarseNow, true) : schedule[size_t(f)];
         wgpu::CommandEncoder enc = gpu.device.CreateCommandEncoder();
         stamp(enc, 0);
         if (st.ctrlChanged) {
@@ -233,7 +263,9 @@ int main(int argc, char** argv) {
           solver.encodeControls(enc);
         }
         stamp(enc, 1);
-        solver.encodeStep(enc);
+        const int frameGrid = app::encodeUpdates(solver, enc, coarseNow, kUsed);
+        if (live) schedule[size_t(f)] = kUsed;
+        solver.encodeShow(enc);
         stamp(enc, 2);
         topopt::ViewExtras extras;
         extras.loadArrows = false;
@@ -251,6 +283,16 @@ int main(int argc, char** argv) {
         tm.stepMs = double(t[2] - t[1]) / 1e6;
         tm.renderMs = double(t[3] - t[2]) / 1e6;
         tm.ms = double(t[3] - t[0]) / 1e6;
+        tm.k = kUsed; tm.grid = frameGrid;
+        if (live) {
+          arriving.push_back({tm.ms, kUsed, frameGrid});
+          tNow += std::max(FRAME, tm.ms);
+          winFrames++;
+          if (tNow - winT0 > 500) {  // the budget shrinks when frames get dropped and grows back otherwise
+            sched.window(winFrames * 1000.0 / (tNow - winT0), FPS, tNow > 1500);
+            winFrames = 0; winT0 = tNow;
+          }
+        }
         perFrame(f, st, built, tm);
       }
     };
@@ -260,6 +302,7 @@ int main(int argc, char** argv) {
       FrameTiming& b = best[size_t(f)];
       b.ms = std::min(b.ms, tm.ms); b.stepMs = std::min(b.stepMs, tm.stepMs); b.renderMs = std::min(b.renderMs, tm.renderMs);
       b.ctrlMs = std::min(b.ctrlMs, tm.ctrlMs);
+      b.k = tm.k; b.grid = tm.grid;
     };
     for (int r = 0; r < a.timingRuns; r++) {
       run([&](int f, const FrameState&, const app::FootbridgePrimitives&, const FrameTiming& tm) { keepMin(f, tm); });
@@ -326,8 +369,8 @@ int main(int argc, char** argv) {
       }
       if (a.stills) for (int k = 0; k < 8; k++) if (stillFrames[k] == f) app::writePng(dir + "/" + stillNames[k] + ".png", W, H, px.data());
       if (f % 100 == 0 || f == a.frames - 1)
-        std::fprintf(stderr, "frame %4d/%d  total %.1f ms (controls %.2f, update %.1f, render %.1f)  J %.3f  material %.1f%%\n", f, a.frames, tm.ms, tm.ctrlMs,
-                     tm.stepMs, tm.renderMs, J, 100 * vol);
+        std::fprintf(stderr, "frame %4d/%d  total %.1f ms (controls %.2f, %u update(s) %.1f, render %.1f)  J %.3f  material %.1f%%\n", f, a.frames, tm.ms,
+                     tm.ctrlMs, tm.k, tm.stepMs, tm.renderMs, J, 100 * vol);
     });
     if (ffRaw && pclose(ffRaw) != 0) throw std::runtime_error("ffmpeg (per-update stream) failed");
     if (ffFinal && pclose(ffFinal) != 0) throw std::runtime_error("ffmpeg (final video) failed");
@@ -338,10 +381,12 @@ int main(int argc, char** argv) {
       js.precision(17);
       js << "{\"W\":" << W << ",\"H\":" << H << ",\"NX\":" << grid.nx << ",\"NY\":" << grid.ny << ",\"NZ\":" << grid.nz << ",\"FPS\":" << FPS << ",\"TOTAL_FRAMES\":" << a.frames
          << ",\"runs\":" << 1 + a.timingRuns << ",\"label\":\"" << label << "\",\"caps\":[";
+      uint64_t updates = 0;
       for (size_t f = 0; f < caps.size(); f++) {
         const Cap& c = caps[f];
         const FrameTiming& b = best[f];
-        js << (f ? "," : "") << "{\"f\":" << f << ",\"u\":" << f + 1 << ",\"ms\":" << c.tm.ms << ",\"ctrlMs\":" << c.tm.ctrlMs << ",\"stepMs\":" << c.tm.stepMs << ",\"renderMs\":"
+        updates += b.k;  // u: updates done after this frame; k of them in it, on grid 0 (full), 1 (coarse) or -1 (both)
+        js << (f ? "," : "") << "{\"f\":" << f << ",\"u\":" << updates << ",\"k\":" << b.k << ",\"grid\":" << b.grid << ",\"ms\":" << c.tm.ms << ",\"ctrlMs\":" << c.tm.ctrlMs << ",\"stepMs\":" << c.tm.stepMs << ",\"renderMs\":"
            << c.tm.renderMs << ",\"ctrl\":" << (c.ctrl ? 1 : 0) << ",\"msMin\":" << b.ms << ",\"stepMsMin\":" << b.stepMs << ",\"renderMsMin\":" << b.renderMs << ",\"J\":";
         if (c.haveStats) js << c.J << ",\"vol\":" << c.vol; else js << "null,\"vol\":null";
         js << "}";
@@ -351,13 +396,20 @@ int main(int argc, char** argv) {
     auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0 : v[v.size() / 2]; };
     std::vector<double> ms, stepMs, renMs, ctrlMs;
     double total = 0;
+    uint64_t updates = 0, coarseUpdates = 0;
+    int slow = 0;
     for (size_t f = 0; f < best.size(); f++) {
       ms.push_back(best[f].ms); stepMs.push_back(best[f].stepMs); renMs.push_back(best[f].renderMs);
       if (caps[f].ctrl) ctrlMs.push_back(best[f].ctrlMs);
       total += std::max(FRAME, best[f].ms);
+      updates += best[f].k;
+      if (best[f].grid == 1) coarseUpdates += best[f].k;
+      if (best[f].ms > FRAME) slow++;
     }
-    std::printf("%d frames, %d run(s): real-time duration %.2f s (%.1f frames/s); per-frame minimum GPU ms: median %.2f (update %.2f, render %.2f, controls %.2f)\n",
-                a.frames, 1 + a.timingRuns, total / 1000, a.frames / (total / 1000), med(ms), med(stepMs), med(renMs), med(ctrlMs));
+    std::printf("%d frames, %d run(s): real-time duration %.2f s (%.1f frames/s, %d frames longer than 1/60 s); %llu updates (%.0f per second; %llu of them on the "
+                "half-resolution grid); per-frame minimum GPU ms: median %.2f (updates %.2f, render %.2f, controls %.2f)\n",
+                a.frames, 1 + a.timingRuns, total / 1000, a.frames / (total / 1000), slow, (unsigned long long)updates, updates / (total / 1000),
+                (unsigned long long)coarseUpdates, med(ms), med(stepMs), med(renMs), med(ctrlMs));
     if (hashOnly) std::printf("wrote %s, %s.json\n", a.frameHashes.c_str(), a.out.c_str());
     else std::printf("wrote %s%s%s.perupdate.mkv, %s.json\n", a.perUpdateOnly ? "" : a.out.c_str(), a.perUpdateOnly ? "" : ", ", a.out.c_str(), a.out.c_str());
     gpu.waitIdle();

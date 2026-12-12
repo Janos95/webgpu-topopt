@@ -2,6 +2,7 @@
 // This file owns the device, the solver, the renderer and the frame scheduler; page.js owns the DOM (controls, status
 // text, the load gizmo on a 2D overlay canvas) and calls the exported tp_* functions.
 #include "common/scenes.h"
+#include "common/schedule.h"
 #include "topopt/topopt.h"
 
 #include <emscripten/emscripten.h>
@@ -46,11 +47,9 @@ struct WebApp {
   // footbridge scene: its own solver (f32 work vectors), control points and clearance box edited by the page
   bool solverIsFB = false, pendingFB = false, fbHighlight = false;
   std::optional<app::FootbridgeState> fb;
-  // scheduler: updates per frame from the GPU time of the previous frames (see page notes in 3d.html)
-  double manualK = -1, targetMs = 14, budget = 14, maxpix = 1.0e6, kf = 1, acc = 0, cEst = -1, rEst = -1;
-  // the cost of an update on the full grid [0] and on the coarse grid [1] (the opening, after a move of the controls)
-  double cGrid[2] = {-1, -1};
-  bool coarseNow = false;
+  // updates per frame from the GPU time of the previous frames (common/schedule.h; see the page notes in 3d.html)
+  app::UpdateScheduler sched;
+  double maxpix = 1.0e6;
   int inflight = 0;
   uint64_t updates = 0, updCount = 0, frames = 0, rafCount = 0, encoded = 0;
   double fpsT0 = 0, fps = 0, updRate = 0, rafRate = 60, startT = 0, readyT = 0;
@@ -163,34 +162,11 @@ void startScene(const app::Scene* sc) {
     }
     a.solver->init();
     a.cam = sc->cam;
-    a.updates = 0; a.encoded = 0; a.acc = 0; a.startT = emscripten_get_now();
+    a.updates = 0; a.encoded = 0; a.sched.acc = 0; a.startT = emscripten_get_now();
     a.needVolume = true; a.viewDirty = true;
   } catch (const std::exception& e) {
     fail(std::string("Error: ") + e.what());
   }
-}
-
-// ms: GPU time of a frame that ran k updates and rendered
-// updates per frame for the grid that runs now, from what an update on it cost in earlier frames (the two grids
-// differ by a factor of about six; while one of them has not been measured, the other one's cost stands in)
-void chooseK() {
-  WebApp& a = *A;
-  if (a.manualK > 0) return;
-  double c = a.cGrid[a.coarseNow ? 1 : 0];
-  if (c < 0) { const double o = a.cGrid[a.coarseNow ? 0 : 1]; if (o > 0) c = a.coarseNow ? o / 6 : o * 6; }
-  if (c < 0) return;
-  a.cEst = c;
-  a.kf = std::min(16.0, std::max(1.0, (a.budget - (a.rEst < 0 ? 1 : a.rEst)) / c));
-}
-void adaptUpdates(double ms, uint32_t k, int grid) {
-  WebApp& a = *A;
-  if (!(ms > 0) || ms > 500) return;
-  if (k == 0) { a.rEst = a.rEst < 0 ? ms : 0.9 * a.rEst + 0.1 * ms; return; }
-  if (grid < 0) return;  // a frame in which the grid changed
-  const double c = std::max(0.1, (ms - (a.rEst < 0 ? 1 : a.rEst)) / k);
-  double& e = a.cGrid[grid];
-  e = e < 0 ? c : 0.8 * e + 0.2 * c;
-  chooseK();
 }
 
 void frame(double now) {
@@ -205,7 +181,7 @@ void frame(double now) {
     const double ms = p ? double(p[3] - p[0]) / 1e6 : 0;
     t.buf.Unmap();
     *t.state = 0;
-    adaptUpdates(ms, t.k, t.grid);
+    a.sched.measured(ms, t.k, t.grid);
   }
   if (a.busy && a.solver->ready() && a.renderer) {  // scene set up: the first update runs with the next frame
     a.busy = false;
@@ -222,9 +198,7 @@ void frame(double now) {
   }
   const bool hasPendingFB = a.fb && a.pendingFB;
   if (!a.running && !a.viewDirty && !hasPendingFB) return;
-  uint32_t kUsed = 0;
-  if (a.solver->onCoarseGrid() != a.coarseNow) { a.coarseNow = !a.coarseNow; a.acc = 0; chooseK(); }
-  if (a.running) { a.acc += a.kf; kUsed = uint32_t(std::floor(a.acc)); a.acc -= kUsed; }
+  uint32_t kUsed = a.sched.beginFrame(a.solver->onCoarseGrid(), a.running);
   wgpu::CommandEncoder enc = a.device.CreateCommandEncoder();
   TsRead* ts = nullptr;
   if (a.running && a.timestamps) for (TsRead& t : a.tsPool) if (*t.state == 0) { ts = &t; break; }
@@ -242,11 +216,7 @@ void frame(double now) {
     a.pendingFB = false; a.viewDirty = true; a.needVolume = true;
   }
   // (a frame's updates end where the grid changes: the next frame's count is the other grid's)
-  int frameGrid = a.coarseNow ? 1 : 0;
-  for (uint32_t k = 0; k < kUsed; k++) {
-    a.solver->encodeStep(enc);
-    if (a.solver->onCoarseGrid() != a.coarseNow) { frameGrid = k == 0 ? (a.coarseNow ? 0 : 1) : -1; kUsed = k + 1; break; }
-  }
+  const int frameGrid = app::encodeUpdates(*a.solver, enc, a.sched.coarseNow, kUsed);
   a.encoded += kUsed;
   a.solver->encodeShow(enc);
   a.renderer->setView(a.cam, a.load, a.scene->supports, a.fb ? a.fb->viewExtras(a.fbHighlight) : topopt::ViewExtras{});
@@ -295,7 +265,7 @@ void frame(double now) {
     if (!A) return;
     A->inflight--;
     A->frames++; A->updates += kUsed; A->updCount += kUsed;
-    if (wallTime) adaptUpdates(emscripten_get_now() - tSubmit, kUsed, frameGrid);
+    if (wallTime) A->sched.measured(emscripten_get_now() - tSubmit, kUsed, frameGrid);
   });
   if (ts) {
     ts->k = kUsed; ts->grid = frameGrid;
@@ -307,10 +277,8 @@ void frame(double now) {
   if (now - a.fpsT0 > 500) {
     const double dt = now - a.fpsT0;
     a.fps = a.frames * 1000 / dt; a.updRate = a.updCount * 1000 / dt; a.rafRate = a.rafCount * 1000 / dt;
-    if (a.running && !a.busy && a.manualK <= 0) {  // the budget shrinks when frames get dropped and grows back otherwise
-      if (a.fps < 0.92 * a.rafRate) { if (now - a.readyT > 1500) a.budget = std::max(std::min(6.0, a.targetMs), a.budget * 0.9); }
-      else if (a.fps > 0.97 * a.rafRate) a.budget = std::min(a.targetMs, a.budget + 0.25);
-    }
+    // the budget shrinks when frames get dropped and grows back otherwise
+    if (a.running && !a.busy) a.sched.window(a.fps, a.rafRate, now - a.readyT > 1500);
     a.frames = 0; a.updCount = 0; a.rafCount = 0; a.fpsT0 = now;
   }
 }
@@ -337,8 +305,7 @@ EMSCRIPTEN_KEEPALIVE void tp_init(int ny, int sceneIndex, int readback, int clas
   A->grid = {uint32_t(2 * ny), uint32_t(ny), uint32_t(ny)};
   A->scene = &app::scenes()[size_t(std::clamp(sceneIndex, 0, int(app::scenes().size()) - 1))];
   A->readback = readback != 0; A->classic = classic != 0;
-  A->targetMs = A->budget = budget; A->maxpix = maxpix; A->manualK = manualK;
-  if (manualK > 0) A->kf = manualK;
+  A->sched.setTarget(budget); A->maxpix = maxpix; A->sched.setManual(manualK);
   A->cam = A->scene->cam;
   A->instance = wgpu::CreateInstance(nullptr);
   wgpu::RequestAdapterOptions ao;
@@ -459,7 +426,7 @@ EMSCRIPTEN_KEEPALIVE void tp_status(double* out) {
   if (!A || !A->solver) { for (int i = 0; i < 17; i++) out[i] = 0; return; }
   if (!A->busy && !A->failed) A->solver->update();  // statistics also arrive while no frames run (paused page)
   const topopt::Stats& st = A->solver->stats();
-  const double v[16] = {A->fps, A->updRate, A->rafRate, A->budget, A->kf, A->cEst, A->rEst, double(A->updates), st.J, st.volFrac,
+  const double v[16] = {A->fps, A->updRate, A->rafRate, A->sched.budget, A->sched.kf, A->sched.cEst, A->sched.rEst, double(A->updates), st.J, st.volFrac,
                         double(A->solver->statsSerial()), A->busy ? 1.0 : 0.0, double(A->encoded), double(A->solver->params().loadPad), st.C, st.res};
   for (int i = 0; i < 16; i++) out[i] = v[i];
   out[16] = A->solver->onCoarseGrid() ? 1.0 : 0.0;

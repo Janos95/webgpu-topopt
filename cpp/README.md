@@ -302,12 +302,22 @@ cpp/build/native/apps/headless/topopt_record --n 256 --size 1920x1080 --timing-r
     --out footbridge.mp4 --ffmpeg node_modules/ffmpeg-static/ffmpeg --stills
 ```
 
-Every recorded frame is one frame of the interactive loop (controls, one update, the render at full resolution),
-timed with GPU timestamp queries. The session is first run `--timing-runs` times without readback; each frame is then
-shown for max(1/60 s, its minimum GPU time over the runs), so the video plays at the speed this GPU runs the demo,
-without cuts. Output: `<out>` (H.264, 60 frames/s), `<out>.perupdate.mkv` (one video frame per update),
-`<out>.json` (timings, objective), `<out>.ass` (captions). `--frame-hashes FILE` writes a fingerprint per composited
-frame instead of encoding (no ffmpeg needed).
+The recorder plays like the page: the solver has the footbridge scene's demo parameters (`apps/common/scenes.h`:
+coarse opening, coarse grid on moves, sparse updates), and every recorded frame is one frame of the page's loop: the
+controls (if they moved), as many updates as the page's policy allows (`apps/common/schedule.h`, shared with the web
+frontend: a budget of 14 ms of GPU time per frame over the measured cost of an update, at least one, measured
+separately for the full and the half-resolution grid) and the render at full resolution, timed with GPU timestamp
+queries. The first run of the session applies the policy to its own measurements and fixes every frame's number of
+updates; the `--timing-runs` runs without readback and the recording run repeat those, and each frame is then shown
+for max(1/60 s, its minimum GPU time over the runs). So the video plays at the speed this GPU runs the page (at the
+video's resolution: the page itself renders at most one megapixel), without cuts. The times mean that only while
+the GPU is as busy as under the page: a tool that waits for every frame lets it clock down, so pin the clocks while
+recording (`sudo nvidia-smi -lgc 2610,3120`, `-lmc 10501,10501`; `-rgc`, `-rmc` afterwards). `--k K` takes a fixed
+number of updates per frame instead (the page's `?k=`), `--budget MS` another budget (`?budget=`); `--sparse`,
+`--coarse-start`, `--coarse-on-move`, `--gate` and `--coarse-view` are the page's solver options.
+Output: `<out>` (H.264, 60 frames/s), `<out>.perupdate.mkv` (one video frame per frame of the loop), `<out>.json`
+(timings, updates per frame, objective), `<out>.ass` (captions). `--frame-hashes FILE` writes a fingerprint per
+composited frame instead of encoding (no ffmpeg needed; it needs `--k`, since the policy depends on timings).
 
 **Web page**: `3d.html` in the repository root loads `cpp/web/page.js`, which imports `cpp/web/topopt_web.js`
 (+ `topopt_web.wasm`), the Emscripten build of `apps/web/main.cpp` and the library. `page.js` keeps the DOM side
@@ -379,7 +389,9 @@ is `128x64x64_base_sparse` without `sparseBlurMask` and has the same fingerprint
 switches the sparse solver off after updates without a state step, `128x64x64_base_sparse_toggle` switches it off
 and on with a move of the load in between; their fingerprints come from builds without the savings listed above)
 and the recorder's 950
-composited frames at 320x180, and compares hashes of the design, the scalar slots, the displacement and the frames
+composited frames at 320x180, twice (the page's loop and solver with two updates per frame, `--k 2`; and the plain
+solver with one update per frame, `--k 1 --sparse 0 --coarse-start 0 --coarse-on-move 0 --gate 1e-3`, which is what the
+recorder did before it played like the page: those fingerprints are unchanged), and compares hashes of the design, the scalar slots, the displacement and the frames
 with `tests/golden/`. The sessions without `sparse` and `coarseStart` are the ones that were bit-identical to the
 JavaScript solver; they pin the plain update, which the two options leave untouched. The fingerprints are exact, so they only hold on the
 Dawn revision they were made with (the `ref` build above; `check.sh <build dir>` to use another directory) and
@@ -415,8 +427,8 @@ node cpp/tools/migration/web_compare.mjs 64 60 footbridge  # the two pages: n|de
 ```
 
 `framehash.mjs` stands in for ffmpeg (`--ffmpeg cpp/tools/migration/framehash.mjs`, `FRAME_HASH_OUT=file`) and
-writes a SHA-256 per raw frame; with it the recorder's 950 frames were compared with those of the JavaScript
-recorder at 640x360 and 1920x1080. That recorder was a working script outside the repository, so this one
+writes a SHA-256 per raw frame; with it the recorder's 950 frames (plain solver, one update per frame: the options
+of the `recorder_plain` case above) were compared with those of the JavaScript recorder at 640x360 and 1920x1080. That recorder was a working script outside the repository, so this one
 comparison cannot be repeated from the git history.
 
 The scripts are not needed for work on the library and can be deleted once nobody wants to repeat the comparison.

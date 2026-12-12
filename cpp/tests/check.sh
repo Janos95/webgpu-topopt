@@ -23,6 +23,12 @@ for c in "$HERE"/cases/*.txt; do
   "$BUILD/apps/topopt_solver_check" "$c" "$TMP" 2>/dev/null | grep '^hash' > "$TMP/$name.out" || true
   check "$name" "$TMP/$name.out"
 done
-"$BUILD/apps/headless/topopt_record" --n 32 --size 320x180 --out "$TMP/rec.mp4" --frame-hashes "$TMP/recorder_64x32x32_320x180.out" >/dev/null 2>&1
+# (the recorder plays like the page; a fixed number of updates per frame instead of the page's policy, which depends
+# on the GPU's timings)
+"$BUILD/apps/headless/topopt_record" --n 32 --size 320x180 --k 2 --out "$TMP/rec.mp4" --frame-hashes "$TMP/recorder_64x32x32_320x180.out" >/dev/null 2>&1
 check recorder_64x32x32_320x180 "$TMP/recorder_64x32x32_320x180.out"
+# (the plain solver with one update per frame: the frames that were compared with the JavaScript recorder)
+"$BUILD/apps/headless/topopt_record" --n 32 --size 320x180 --k 1 --sparse 0 --coarse-start 0 --coarse-on-move 0 --gate 1e-3 --out "$TMP/rec.mp4" \
+  --frame-hashes "$TMP/recorder_plain_64x32x32_320x180.out" >/dev/null 2>&1
+check recorder_plain_64x32x32_320x180 "$TMP/recorder_plain_64x32x32_320x180.out"
 [ "$fail" = 0 ] && echo "all fingerprints match" || { echo "fingerprints differ"; exit 1; }
