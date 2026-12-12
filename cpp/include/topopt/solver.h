@@ -46,6 +46,16 @@ struct SolverParams {
   std::array<double, 4> mmSteps{1, 0.5, 0.25, 0.125};  // trial step lengths of the design update
   double mmMove = 1;
   double gateEnergy = 1e-3;  // the design moves only while the relative energy error of the state is below this
+  // The same for the updates of the half-resolution grid that follow a move of the controls (the eight updates
+  // after a move, see coarseOnMove); 0: gateEnergy. While the controls move, every update starts from a state that
+  // the move has just disturbed, and the coarse grid's state step brings it back to gateEnergy within an update or
+  // two. Design steps taken at that accuracy (1% of the energy is 10% of the strains) answer to the state's error
+  // as much as to the move: with gateEnergy = 1e-2 single design steps of a drag change the material volume by 1 to
+  // 2%, back and forth, and the thin members flicker. With a tighter gate there the design follows the drag
+  // without that. In those updates the coarse grid takes up to four CG steps (instead of two) until the gate opens:
+  // its state step is cheap, and the design then keeps following a drag in which the controls move with every
+  // update. (Never looser than gateEnergy.)
+  double gateOnMove = 0;
   double scaleMax = 1;
   double sdsTau = 0.15;      // step scale of the smoothed-gradient direction
   // Storage of the state solver's work vectors (search direction, preconditioned residual, coarse multigrid

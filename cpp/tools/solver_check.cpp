@@ -87,6 +87,7 @@ int main(int argc, char** argv) {
         else if (k == "coarseAdaptMinMove") params.coarseAdaptMinMove = int(v);
         else if (k == "sparseCoarseMasks") params.sparseCoarseMasks = int(v);
         else if (k == "sparseBlurMask") params.sparseBlurMask = v != 0;
+        else if (k == "gateOnMove") params.gateOnMove = v;
         else if (k == "sparseRebuildRatio") params.sparseRebuildRatio = v;
         else if (k == "stateEvery") params.stateEvery = int(v);
         else if (k == "stateSkipTol") params.stateSkipTol = v;

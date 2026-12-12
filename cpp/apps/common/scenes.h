@@ -107,6 +107,10 @@ struct DemoOptions {
   // library's default is 1e-3; the demos take 1e-2: fewer updates in which the design waits for the state after a
   // step or a move of the load, and the designs it settles into are equivalent.
   double gateEnergy = 1e-2;
+  // In the eight updates of the half-resolution grid after a move of the controls, the design moves only below a
+  // tenth of that error, and such an update takes up to four CG steps to get there (SolverParams::gateOnMove): at
+  // 1e-2 the design steps of a drag answer to the state's error after every move, and the thin members flicker.
+  double gateOnMove = 1e-3;
 };
 inline DemoOptions& demoOptions() { static DemoOptions o; return o; }
 
@@ -122,7 +126,7 @@ inline topopt::SolverParams solverParams(const Scene& sc, topopt::SolverParams p
   p.sparsePeriod = demoOptions().sparsePeriod; p.sparseRebuild = demoOptions().sparseRebuild; p.sparseCalm = demoOptions().sparseCalm;
   p.stateEvery = demoOptions().stateEvery; p.sparseStay = demoOptions().sparseStay; p.sparseRebuildRatio = demoOptions().sparseRebuildRatio;
   p.sparseCoarseMasks = demoOptions().sparseCoarseMasks; p.sparseRings = demoOptions().sparseRings;
-  p.gateEnergy = demoOptions().gateEnergy;
+  p.gateEnergy = demoOptions().gateEnergy; p.gateOnMove = demoOptions().gateOnMove;
   return p;
 }
 

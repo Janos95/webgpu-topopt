@@ -125,6 +125,20 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   beside the ribbon: at 256x128x128 the footbridge grows an arch beside its deck when the clearance box is pushed
   under it, which the 512 grid, with a strip of three of its own cells, does not.) `voidMovesOnFullGrid` keeps
   moves that change void regions only on the full grid instead.
+- `gateOnMove` (demos: 1e-3, with `gateEnergy = 1e-2`): the gate for the eight updates of the half-resolution grid
+  that follow a move of the controls. While the controls move, every update starts from a state that the move has
+  just disturbed; the coarse grid's state step brings it back under `gateEnergy` within an update or two, and at 1e-2
+  (1% of the energy is 10% of the strains) the design steps then answer to what is left of the disturbance as much as
+  to the move. Measured on the footbridge at 512x256x256 with the page's loop: single design steps of a spline drag
+  change the material volume by 1 to 2%, back and forth, and the struts under the deck flicker (1.5 per mille of the
+  video's pixels jump from one frame to the next during the drags, against 0.2 when the design does not move during
+  a drag). With `gateOnMove = 1e-3` the design still follows the drag and that share is 0.3 per mille. So that it
+  also follows where the controls move with every update (the scripted sessions of `topopt_solver_trace`), an update
+  under this gate takes up to four CG steps instead of two until the gate opens (`stctrl` once more per extra step,
+  dispatch groups 13 and 14). An update during those scripted drags then costs 7.6 to 8.5 ms instead of 4.1 to 4.4 at
+  512x256x256 (the footbridge's session with its three drags 11% more GPU time, the others 1 to 3%), and the designs
+  after the moves are as good as before or better (frozen-design score after moves x5.6 against x5.5). The update
+  program exists once per gate (the control kernels have the tolerance in their uniforms).
 - `coarseShowLinear`: what `phi()` holds while a coarse grid runs. By the library's default every coarse cell appears
   as its eight cells, which is the coarse iterate exactly but looks ribbed on the full display grid. With
   `coarseShowLinear` the coarse design is interpolated trilinearly between the coarse cell centres instead (nothing
@@ -210,7 +224,7 @@ error of the state of 1e-2 (`gateEnergy`; the library's default is 1e-3, which t
   the displacement has 426,000 workgroups and cost 0.2 ms switched off.) Every kernel carries the guard, so that
   each has one pipeline; kernels that nothing switches bind an entry larger than any dispatch.
   `guardedDispatch = false` gives the indirect dispatches back.
-- The demos run the opening as 200 updates at half the resolution, `coarseOnMove = 40`, both takeover options,
+- The demos run the opening as 200 updates at half the resolution, `coarseOnMove = 40` with `gateOnMove = 1e-3`, both takeover options,
   `coarseVoidStrip = 4`, `stateEvery = 3`, `sparseStay = 4`, `sparseRebuildRatio = 20`, `sparseCoarseMasks = 1`, and
   looser sparse settings than the library's defaults (`sparsePeriod = 16`, `sparseRebuild = 4`, `sparseCalm = 1`,
   `sparseRings = 1`):
@@ -384,7 +398,8 @@ cpp/build/native/apps/glfw/topopt_window --scene footbridge --n 64 --selftest   
 load-pad drag, a spline drag and a clearance-box drag on the footbridge, regions next to a patch load, f16 and f32
 work vectors; the same kinds of session with sparse updates and with a coarse-to-fine start; and three `_move`
 sessions with the demos' options: the opening at a quarter and half the resolution, a move of the load, the load pad
-and the footbridge's regions on the coarse grid, and the hand-back to the full grid; `128x64x64_base_sparse_noblurmask`
+and the footbridge's regions on the coarse grid, and the hand-back to the full grid; `64x32x32_footbridge_move_gate`
+is the footbridge's session with the demos' gates, `gateEnergy` 1e-2 and `gateOnMove` 1e-3; `128x64x64_base_sparse_noblurmask`
 is `128x64x64_base_sparse` without `sparseBlurMask` and has the same fingerprints; `128x64x64_base_sparse_switch`
 switches the sparse solver off after updates without a state step, `128x64x64_base_sparse_toggle` switches it off
 and on with a move of the load in between; their fingerprints come from builds without the savings listed above)

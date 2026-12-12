@@ -43,9 +43,12 @@ constexpr uint32_t IND_DESIGN = 0, IND_DOBJ = 1, IND_STATE2 = 2;
 constexpr uint32_t IND_DENSE = 3, IND_SPARSE = 4, IND_SYNC = 5;
 constexpr uint32_t IND_STEP_DENSE = 7, IND_STEP_SPARSE = 8;  // line search and design step on the whole grid / the active tiles
 constexpr uint32_t IND_ACT = 9;  // the rebuild of the active set after a design step
+constexpr uint64_t MOVE_GATE_UPDATES = 8;  // SolverParams::gateOnMove holds for this many coarse updates after a move
 // the coarse levels' stiffness and the coarsest factorization in the sparse solver: at the start of the first update
 // with a state step after a design step (shaders/solver/spmode.wgsl), not after every design step
 constexpr uint32_t IND_HIER = 12;
+// a third and a fourth state step of an update of the coarse grid right after a move of the controls (gateOnMove)
+constexpr uint32_t IND_STATE3 = 13, IND_STATE4 = 14;
 // the smoothing passes after the first: their axes, and how far (in cells) from the active design tiles the design
 // step depends on their output (shaders/solver/blurmask.wgsl)
 constexpr int BLUR_AXIS[5] = {1, 2, 0, 1, 2};
@@ -302,6 +305,10 @@ struct Solver::Impl {
   bool coarsePhase = false;
   uint64_t coarseIter = 0, coarseDone = 0, coarseTarget = 0;
   bool detour = false, adoptPending = false;  // the coarse grid runs after a move of the controls / is about to
+  // gateOnMove: updates of the coarse grid since the last move of the controls (those right after a move wait for
+  // the tighter gate), and on the coarse solver itself, whether its next update has that gate
+  uint64_t coarseSinceMove = MOVE_GATE_UPDATES;
+  bool tightGate = false;
   bool showPending = false;                   // deferShow: phi() does not show the coarse grid's latest update yet
   // coarseAdaptTol: the end of a coarse phase is decided from the coarse grid's objective, read back every
   // ADAPT_WINDOW coarse updates. adaptEpoch changes whenever earlier samples stop being comparable (a new phase, a
@@ -1099,7 +1106,7 @@ struct Solver::Impl {
   }
   // gate: the design moves only while r.z (the energy-norm error^2 of the state) <= gateEnergy * f.v
   struct Gate { uint32_t slot; double max; uint32_t ffSlot; };
-  Gate gate() const { return {SL_STATE, o.gateEnergy, SL_STATS}; }
+  Gate gate() const { return {SL_STATE, tightGate && o.gateOnMove > 0 ? std::min(o.gateEnergy, o.gateOnMove) : o.gateEnergy, SL_STATS}; }
   Words dpWords(uint32_t sbase = 0) const {
     const auto& s = o.mmSteps;
     const Gate gt = gate();
@@ -1640,6 +1647,7 @@ struct Solver::Impl {
   void startCoarse() {
     coarsePhase = false; coarseIter = 0; coarseDone = 0; coarseTarget = 0;
     detour = false; adoptPending = false; showPending = false;
+    coarseSinceMove = MOVE_GATE_UPDATES;
     if (!canCoarseStart()) { coarse.reset(); return; }
     // the coarse solver is kept for the next restart (its pipelines take longer to build than its buffers cost)
     if (!coarse) coarse = std::make_unique<Solver>(device, Grid{g.nx / 2, g.ny / 2, g.nz / 2}, coarseParams());
@@ -1677,6 +1685,7 @@ struct Solver::Impl {
     return true;
   }
   void controlsMoved() {
+    coarseSinceMove = 0;
     if (coarsePhase) {
       // (with coarseAdaptTol a move during the opening makes the rest of it a phase after a move: coarseOnMove at most)
       if (!detour && o.coarseAdaptTol > 0 && o.coarseOnMove > 0) { detour = true; coarseTarget = uint64_t(o.coarseOnMove); }
@@ -1801,8 +1810,10 @@ struct Solver::Impl {
   }
 
   // ---------------------------------------------------------------- the update program
+  // (one per gate as well: the control kernels have the gate's tolerance in their uniforms)
   const Program& program(int parity) {
-    auto it = progs.find(parity);
+    const int key = parity + (tightGate ? 2 : 0);
+    auto it = progs.find(key);
     if (it != progs.end()) return it->second;
     const wgpu::Buffer &vIn = vBufs[parity], &vOut = vBufs[1 - parity], &pIn = pBufs[parity], &pOut = pBufs[1 - parity];
     // ops that the control kernels can switch off: their dispatch sizes go through the dispatch table (guarded
@@ -1961,15 +1972,29 @@ struct Solver::Impl {
     }
     const size_t stateCtrlAt = pr.state.size();
     pr.state.emplace_back();
+    std::vector<std::pair<size_t, uint32_t>> laterCtrlAt;  // (gateOnMove) the controls of a third and a fourth step
     {
-      Ops st2;
-      st2.push_back(opMat(0, true, vOut, r, f, residJac0()));
-      vcycleOps(st2, r, z, {true, int(rz), int(rr), true});
-      opCgXpbyDot(st2, rz, cg.sPrevRZ, cg.sPrevOpen, cg.sPR, pOut);  // in place, so pOut is current whether or not this ran
-      opEnergyDot(st2, pOut, int(pq));
-      st2.push_back(opSoaAxpy(vOut, pOut, cg.sPR, pq));
-      opVUpdateAEStats(st2, vOut, nullptr, vOut, 0, 0, SL_STATS, rr, false, cg);
-      for (const Op& op : st2) pr.state.push_back(wrapInd(op, IND_STATE2));
+      auto stepInPlace = [&](uint32_t group) {
+        Ops st2;
+        st2.push_back(opMat(0, true, vOut, r, f, residJac0()));
+        vcycleOps(st2, r, z, {true, int(rz), int(rr), true});
+        opCgXpbyDot(st2, rz, cg.sPrevRZ, cg.sPrevOpen, cg.sPR, pOut);  // in place, so pOut is current whether or not this ran
+        opEnergyDot(st2, pOut, int(pq));
+        st2.push_back(opSoaAxpy(vOut, pOut, cg.sPR, pq));
+        opVUpdateAEStats(st2, vOut, nullptr, vOut, 0, 0, SL_STATS, rr, false, cg);
+        for (const Op& op : st2) pr.state.push_back(wrapInd(op, group));
+      };
+      stepInPlace(IND_STATE2);
+      // Right after a move of the controls the coarse grid's design waits for the tighter gate (gateOnMove). The
+      // state step is cheap there, so the update takes up to two more of them: the design then follows a drag in
+      // which the controls move with every update, instead of waiting for its end.
+      if (!sp && tightGate && o.gateOnMove > 0 && o.gateOnMove < o.gateEnergy) {
+        for (uint32_t group : {IND_STATE3, IND_STATE4}) {
+          laterCtrlAt.emplace_back(pr.state.size(), group);
+          pr.state.emplace_back();
+          stepInPlace(group);
+        }
+      }
     }
     if (sp) {
       // after a dense update the two displacement buffers agree, so that sparse updates can leave tiles alone;
@@ -2040,8 +2065,10 @@ struct Solver::Impl {
       }
       const Gate gt = gate();
       const double n = double(indEntries.size());
-      pr.state[stateCtrlAt] = op3D("stctrl", 0, sp ? Flags{{"SPARSE", "1"}} : Flags{}, {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max)},
-                                   {{1, S}, {2, indTable}, {3, indBuf}}, 1, 1, 1);
+      pr.state[stateCtrlAt] = op3D("stctrl", 0, sp ? Flags{{"SPARSE", "1"}} : Flags{},
+                                   {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max), U(IND_STATE2), U(0), U(0), U(0)}, {{1, S}, {2, indTable}, {3, indBuf}}, 1, 1, 1);
+      for (const auto& [at, group] : laterCtrlAt)
+        pr.state[at] = op3D("stctrl", 0, {}, {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max), U(group), U(1), U(0), U(0)}, {{1, S}, {2, indTable}, {3, indBuf}}, 1, 1, 1);
       if (sp)
         pr.state[modeCtrlAt] = op3D("spmode", 0, {},
                                     {U(n), U(gt.slot), U(gt.ffSlot), F(gt.max), U(double(std::max(1, o.sparsePeriod))), U(tNode.count()),
@@ -2052,7 +2079,7 @@ struct Solver::Impl {
                                      F(sp ? o.sparseRebuildRatio : 0.0), U(pq), U(cg.sPrevOpen), U(0)},
                                     sp ? Binds{{1, S}, {2, indTable}, {3, indBuf}, {4, COUNTS}} : Binds{{1, S}, {2, indTable}, {3, indBuf}}, 1, 1, 1);
     }
-    return progs.emplace(parity, std::move(pr)).first->second;
+    return progs.emplace(key, std::move(pr)).first->second;
   }
 
   // what a moved pad or changed regions need before the next update: one pass "ctrl"
@@ -2098,6 +2125,9 @@ struct Solver::Impl {
     }
     if (coarsePhase) {
       if (coarseIter < coarseTarget) {
+        // (gateOnMove) right after a move of the controls the coarse grid's design waits for a more accurate state
+        coarse->d_->tightGate = coarseSinceMove < MOVE_GATE_UPDATES;
+        if (coarseSinceMove < MOVE_GATE_UPDATES) coarseSinceMove++;
         coarse->encodeStep(enc, ts);
         if (o.deferShow) showPending = true;
         else encode(enc, {{"show", {opUpPhi(false)}}}, ts);

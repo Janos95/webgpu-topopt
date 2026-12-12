@@ -6,7 +6,8 @@
 //                 [--ffmpeg PATH] [--label TEXT] [--per-update-only] [--stills] [--frame-hashes FILE]
 //                 [--budget MS] [--k K]            the page's ?budget= (GPU ms per frame, default 14) and ?k= (a fixed
 //                                                  number of updates per frame instead of the policy)
-//                 [--sparse 0|1] [--coarse-start N] [--coarse-on-move N] [--gate G] [--coarse-view linear|blocks]
+//                 [--sparse 0|1] [--coarse-start N] [--coarse-on-move N] [--gate G] [--gate-on-move G]
+//                 [--coarse-view linear|blocks]
 //                                                  the demos' solver options, as on the page (default: the page's)
 //
 // The recorder plays like the page. The solver has the footbridge scene's demo parameters (apps/common/scenes.h), and
@@ -179,8 +180,9 @@ int main(int argc, char** argv) {
     else if (k == "--coarse-on-move") app::demoOptions().coarseOnMove = std::atoi(next());
     else if (k == "--coarse-view") app::demoOptions().coarseShowLinear = std::string(next()) != "blocks";
     else if (k == "--gate") app::demoOptions().gateEnergy = std::atof(next());
+    else if (k == "--gate-on-move") app::demoOptions().gateOnMove = std::atof(next());
     else if (k == "--frame-hashes") a.frameHashes = next();
-    else { std::fprintf(stderr, "usage: topopt_record [--n N] [--size WxH] [--frames F] [--timing-runs R] [--out FILE.mp4] [--ffmpeg PATH] [--label TEXT] [--per-update-only] [--stills] [--frame-hashes FILE] [--budget MS] [--k K] [--sparse 0|1] [--coarse-start N] [--coarse-on-move N] [--gate G] [--coarse-view linear|blocks]\n"); return 2; }
+    else { std::fprintf(stderr, "usage: topopt_record [--n N] [--size WxH] [--frames F] [--timing-runs R] [--out FILE.mp4] [--ffmpeg PATH] [--label TEXT] [--per-update-only] [--stills] [--frame-hashes FILE] [--budget MS] [--k K] [--sparse 0|1] [--coarse-start N] [--coarse-on-move N] [--gate G] [--gate-on-move G] [--coarse-view linear|blocks]\n"); return 2; }
   }
   try {
     if (!a.frameHashes.empty() && a.k <= 0) throw std::runtime_error("--frame-hashes needs --k (a fixed number of updates per frame): the page's policy depends on this GPU's timings");
